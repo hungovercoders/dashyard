@@ -85,6 +85,14 @@ class Storage:
         for key in (contract.dashboard_key(name), contract.instance_key(name)):
             self.s3.delete_object(Bucket=self.bucket, Key=key)
 
+    # which GitHub repository may deploy which dashboard (YAML, as saved)
+
+    def get_deployers_text(self) -> str:
+        return self._get("system/deployers.yaml") or ""
+
+    def put_deployers(self, yaml_text: str) -> None:
+        self._put("system/deployers.yaml", yaml_text, "application/yaml")
+
     # instances
 
     def put_instance(self, instance: contract.Instance) -> None:

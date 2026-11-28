@@ -729,14 +729,58 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
 
     # --- API --------------------------------------------------------------------------
 
-    @admin.post("/api/dashboards", status_code=201)
-    def api_register(body: Annotated[bytes, Body(media_type="application/yaml")]):
+    def invalid(what: str, e: Exception):
+        errors = e.errors if isinstance(e, ContractError) else ["the body is not UTF-8 text"]
+        return JSONResponse({"detail": f"invalid {what}", "errors": errors}, 422)
+
+    def deploying_repository(request: Request) -> dict | None:
+        """If the caller is a GitHub Actions workflow: its verified claims. Its token must
+        have been issued for this dashyard (audience: the admin address)."""
+        header = request.headers.get("authorization", "")
+        if not header.lower().startswith("bearer "):
+            return None
         try:
-            spec = register(body.decode())
+            return auth.github_claims(header[7:], settings.url("admin", ""))
+        except AuthError as e:
+            raise HTTPException(401, str(e)) from e
+
+    @app.post("/api/dashboards", status_code=201, dependencies=[Depends(admin_host)])
+    def api_register(request: Request, body: Annotated[bytes, Body(media_type="application/yaml")]):
+        """Register or replace a dashboard. For administrators, and for a GitHub repository
+        deploying a dashboard the allowlist says it may: that is all such a caller can do."""
+        workflow = deploying_repository(request)
+        if workflow is None:
+            admin_viewer(request)
+        try:
+            text = body.decode()
+            spec = contract.parse_dashboard(text, state_bucket=settings.bucket)
+            if workflow is not None:
+                allowed = contract.parse_deployers(storage.get_deployers_text()).get(spec.name, [])
+                if not any(d.matches(workflow) for d in allowed):
+                    raise HTTPException(
+                        403,
+                        f"the repository {workflow.get('repository')} (at {workflow.get('ref')}) "
+                        f"is not allowed to deploy '{spec.name}'. An administrator can allow "
+                        "it under Deployers in dashyard.",
+                    )
+            spec = register(text)
         except (ContractError, UnicodeDecodeError) as e:
-            errors = e.errors if isinstance(e, ContractError) else ["the body is not UTF-8 text"]
-            return JSONResponse({"detail": "invalid dashboard.yaml", "errors": errors}, 422)
+            return invalid("dashboard.yaml", e)
         return view(spec, instance(spec.name))
+
+    @admin.get("/api/deployers")
+    def api_deployers():
+        return contract.parse_deployers(storage.get_deployers_text())
+
+    @admin.put("/api/deployers")
+    def api_put_deployers(body: Annotated[bytes, Body(media_type="application/yaml")]):
+        try:
+            text = body.decode()
+            parsed = contract.parse_deployers(text)
+        except (ContractError, UnicodeDecodeError) as e:
+            return invalid("allowlist", e)
+        storage.put_deployers(text)
+        return parsed
 
     @admin.get("/api/dashboards")
     def api_dashboards():
@@ -793,6 +837,20 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         except ContractError as e:
             return page(request, "register.html", 422, yaml_text=text, errors=e.errors)
         return RedirectResponse(f"/dashboards/{spec.name}", status_code=303)
+
+    @admin.get("/deployers", response_class=HTMLResponse)
+    def ui_deployers(request: Request):
+        return page(request, "deployers.html", yaml_text=storage.get_deployers_text())
+
+    @admin.post("/deployers", response_class=HTMLResponse)
+    def ui_save_deployers(request: Request, body: Annotated[bytes, Body()]):
+        text = parse_qs(body.decode()).get("yaml", [""])[0].replace("\r\n", "\n")
+        try:
+            contract.parse_deployers(text)
+        except ContractError as e:
+            return page(request, "deployers.html", 422, yaml_text=text, errors=e.errors)
+        storage.put_deployers(text)
+        return page(request, "deployers.html", yaml_text=text, saved=True)
 
     def detail(request: Request, name: str, inst: Instance | None, template: str):
         spec = get_spec(name)

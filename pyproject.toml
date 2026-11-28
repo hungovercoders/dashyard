@@ -16,6 +16,9 @@ dependencies = [
     "websockets>=14",
 ]
 
+[project.scripts]
+dashyard = "dashyard.cli:main"
+
 [dependency-groups]
 dev = ["pytest>=8.3", "ruff>=0.8"]
 infra = ["aws-cdk-lib>=2.170", "constructs>=10.4"]
@@ -40,6 +43,7 @@ select = ["E", "F", "I", "B", "UP"]
 [tool.ruff.lint.per-file-ignores]
 # A checklist reads better one check per line.
 "scripts/verify_aws.py" = ["E501"]
+"tests/*" = ["E501"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

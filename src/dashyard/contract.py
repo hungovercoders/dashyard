@@ -193,6 +193,40 @@ def parse_dashboard(text: str, *, state_bucket: str | None = None) -> DashboardS
     return spec
 
 
+class Deployer(_Strict):
+    """A GitHub repository that may deploy a dashboard, optionally from one ref only."""
+
+    repository: str = Field(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+    ref: str | None = Field(default=None, pattern=r"^refs/\S+$")
+
+    def matches(self, claims: dict) -> bool:
+        same_repo = self.repository.lower() == str(claims.get("repository", "")).lower()
+        return same_repo and (self.ref is None or self.ref == claims.get("ref"))
+
+
+def parse_deployers(text: str) -> dict[str, list[Deployer]]:
+    """Validate the allowlist: dashboard name -> the repositories that may deploy it."""
+    try:
+        data = yaml.safe_load(text) or {}
+    except yaml.YAMLError as e:
+        raise ContractError([f"not valid YAML: {e}"]) from e
+    if not isinstance(data, dict):
+        raise ContractError(["must be a mapping of dashboard name to a list of repositories"])
+    errors, out = [], {}
+    for name, entries in data.items():
+        if not isinstance(name, str) or not NAME_RE.fullmatch(name) or name in RESERVED_NAMES:
+            errors.append(f"{name}: not a valid dashboard name")
+            continue
+        try:
+            out[name] = [Deployer.model_validate(e) for e in entries or []]
+        except (ValidationError, TypeError) as e:
+            found = _messages(e) if isinstance(e, ValidationError) else ["must be a list"]
+            errors += [f"{name}: {m}" for m in found]
+    if errors:
+        raise ContractError(errors)
+    return out
+
+
 def new_instance_id() -> str:
     """Sortable by start time; lowercase so it is safe in container names and tags."""
     return f"{datetime.now(UTC):%Y%m%dt%H%M%Sz}-{secrets.token_hex(4)}"

@@ -57,6 +57,23 @@ def _viewer(claims: dict) -> Viewer:
     return Viewer(str(claims.get("sub", "")), str(claims.get("email", "")), tuple(claims["groups"]))
 
 
+def discover(issuer: str) -> dict:
+    """An OpenID Connect issuer's published configuration (OIDC discovery), with its keys."""
+    url = f"{issuer}/.well-known/openid-configuration"
+    try:
+        response = httpx.get(url, timeout=10)
+        response.raise_for_status()
+        config = response.json()
+    except (httpx.HTTPError, ValueError) as e:
+        raise AuthError(f"could not read the configuration published at {issuer}: {e}") from e
+    if config.get("issuer", "").rstrip("/") != issuer:
+        raise AuthError(f"the provider at {issuer} says its issuer is {config.get('issuer')!r}")
+    if not config.get("jwks_uri"):
+        raise AuthError(f"the configuration published at {issuer} has no jwks_uri")
+    config["jwks_client"] = jwt.PyJWKClient(config["jwks_uri"])
+    return config
+
+
 class Auth:
     def __init__(self, settings: Settings, secret: str):
         self.settings = settings
@@ -65,6 +82,7 @@ class Auth:
         self.client_id = settings.oidc_client_id
         self._secret = secret
         self._provider: dict | None = None
+        self._github: dict | None = None
         # The key for the viewer header is derived from the secret, so it stays the same
         # for as long as the secret does and containers started earlier can still check
         # headers after dashyard restarts.
@@ -155,6 +173,29 @@ class Auth:
         except jwt.PyJWTError as e:
             raise AuthError(f"invalid token: {e}") from e
 
+    def github_claims(self, token: str, audience: str) -> dict | None:
+        """The claims of a GitHub Actions token (which repository and ref is running), or
+        None if the token is not one. GitHub signs these itself; nothing is stored here."""
+        issuer = self.settings.github_issuer.rstrip("/")
+        try:
+            if jwt.decode(token, options={"verify_signature": False}).get("iss") != issuer:
+                return None
+        except jwt.PyJWTError:
+            return None
+        try:
+            if self._github is None:
+                self._github = discover(issuer)
+            return jwt.decode(
+                token,
+                self._github["jwks_client"].get_signing_key_from_jwt(token).key,
+                algorithms=["RS256"],
+                issuer=issuer,
+                audience=audience,
+                options={"require": ["exp", "iss", "aud"]},
+            )
+        except jwt.PyJWTError as e:
+            raise AuthError(f"invalid GitHub token: {e}") from e
+
     def dev_viewer(self) -> Viewer:
         """The local stub. Only exists when no provider is configured."""
         if self.kind != "dev":
@@ -204,25 +245,16 @@ class Auth:
         return claims
 
     def provider(self) -> dict:
-        """The provider's published configuration (OIDC discovery), fetched once."""
+        """The provider's published configuration, fetched once."""
         if self._provider is None:
-            url = f"{self.issuer}/.well-known/openid-configuration"
-            try:
-                response = httpx.get(url, timeout=10)
-                response.raise_for_status()
-                config = response.json()
-            except (httpx.HTTPError, ValueError) as e:
-                raise AuthError(f"could not read the sign-in provider's configuration: {e}") from e
-            if config.get("issuer", "").rstrip("/") != self.issuer:
-                raise AuthError(
-                    f"the provider at {self.issuer} says its issuer is {config.get('issuer')!r}"
-                )
-            for required in ("authorization_endpoint", "token_endpoint", "jwks_uri"):
-                if not config.get(required):
-                    raise AuthError(f"the sign-in provider's configuration has no {required}")
-            config["jwks_client"] = jwt.PyJWKClient(config["jwks_uri"])
-            self._provider = config
+            self._provider = discover(self.issuer)
         return self._provider
+
+    def _endpoint(self, name: str) -> str:
+        endpoint = self.provider().get(name)
+        if not endpoint:
+            raise AuthError(f"the sign-in provider's configuration has no {name}")
+        return endpoint
 
     def begin_login(self, redirect_uri: str, **carry: str) -> tuple[str, str]:
         """Start a sign-in: (URL to send the browser to, value for the sign-in cookie).
@@ -241,7 +273,7 @@ class Auth:
             "code_challenge": challenge.rstrip(b"=").decode(),
             "code_challenge_method": "S256",
         }
-        endpoint = self.provider()["authorization_endpoint"]
+        endpoint = self._endpoint("authorization_endpoint")
         separator = "&" if "?" in endpoint else "?"
         attempt = {"state": state, "nonce": nonce, "verifier": verifier, "carry": carry}
         cookie = jwt.encode(
@@ -271,7 +303,7 @@ class Auth:
         secret = self.settings.oidc_client_secret
         try:
             response = httpx.post(
-                self.provider()["token_endpoint"],
+                self._endpoint("token_endpoint"),
                 data=form,
                 auth=(self.client_id, secret) if secret else None,
                 timeout=10,

@@ -135,6 +135,7 @@ class FakeProvider:
         self.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         self.codes: dict[str, dict] = {}
         self.authorizations = 0  # how many times a browser was sent here
+        self.workflow: dict = {}  # as GitHub: the claims of the workflow asking for a token
         provider = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -157,6 +158,13 @@ class FakeProvider:
                             "id_token_signing_alg_values_supported": ["RS256"],
                         }
                     )
+                elif self.path.startswith("/actions-token"):
+                    # What GitHub Actions offers a workflow: a token for the audience asked.
+                    query = parse_qs(urlparse(self.path).query)
+                    if self.headers.get("Authorization") != "Bearer runner-token":
+                        return self._json({}, 401)
+                    token = provider.id_token(aud=query["audience"][0], **provider.workflow)
+                    self._json({"value": token})
                 elif self.path == "/jwks":
                     jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(provider.key.public_key()))
                     self._json({"keys": [{**jwk, "kid": "k1", "use": "sig", "alg": "RS256"}]})
@@ -247,8 +255,16 @@ def provider():
     provider.server.shutdown()
 
 
+@pytest.fixture(scope="session")
+def github():
+    """Stands in for GitHub's token service (token.actions.githubusercontent.com)."""
+    provider = FakeProvider()
+    yield provider
+    provider.server.shutdown()
+
+
 @pytest.fixture
-def settings(provider) -> Settings:
+def settings(provider, github) -> Settings:
     # A bucket per test, so tests never see each other's dashboards.
     return Settings(
         mode="local",
@@ -257,6 +273,7 @@ def settings(provider) -> Settings:
         oidc_issuer=provider.issuer,
         oidc_client_id=CLIENT_ID,
         session_secret=SECRET,
+        github_issuer=github.issuer,
     )
 
 

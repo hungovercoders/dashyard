@@ -1,0 +1,61 @@
+name: Deploy to dashyard
+description: Build a dashboard's image, push it to ECR and register it with dashyard. No stored secrets.
+
+# The calling job needs:
+#   permissions:
+#     id-token: write   # GitHub's own OIDC token: to AWS for the push, to dashyard for the deploy
+#     contents: read
+# and dashyard must list this repository for this dashboard (Deployers, in its admin UI).
+
+inputs:
+  dashyard-url:
+    description: dashyard's admin address, e.g. https://admin.dash.example.com
+    required: true
+  image-repository:
+    description: The ECR repository to push to (the stack's EcrRepositoryUri output)
+    required: true
+  aws-role-arn:
+    description: An IAM role this repository may assume through GitHub OIDC, allowed to push to that repository
+    required: true
+  aws-region:
+    description: The region of the ECR repository
+    required: true
+  dashboard:
+    description: Path to the dashboard.yaml
+    default: dashboard.yaml
+  context:
+    description: Docker build context
+    default: .
+
+outputs:
+  image:
+    description: The image that was pushed and deployed
+    value: ${{ steps.build.outputs.image }}
+
+runs:
+  using: composite
+  steps:
+    - uses: aws-actions/configure-aws-credentials@v4
+      with:
+        role-to-assume: ${{ inputs.aws-role-arn }}
+        aws-region: ${{ inputs.aws-region }}
+    - uses: aws-actions/amazon-ecr-login@v2
+    - id: build
+      shell: bash
+      env:
+        REPOSITORY: ${{ inputs.image-repository }}
+        DASHBOARD: ${{ inputs.dashboard }}
+        CONTEXT: ${{ inputs.context }}
+      run: |
+        name=$(sed -n 's/^name:[[:space:]]*\([a-z0-9-]*\).*/\1/p' "$DASHBOARD" | head -1)
+        image="$REPOSITORY:${name:-dashboard}-${GITHUB_SHA::12}"
+        docker build --platform linux/amd64 -t "$image" "$CONTEXT"
+        docker push "$image"
+        echo "image=$image" >> "$GITHUB_OUTPUT"
+    - shell: bash
+      env:
+        DASHYARD_URL: ${{ inputs.dashyard-url }}
+        DASHBOARD: ${{ inputs.dashboard }}
+        IMAGE: ${{ steps.build.outputs.image }}
+      # The CLI is one standard-library file, run straight from this action's checkout.
+      run: python3 "$GITHUB_ACTION_PATH/src/dashyard/cli.py" deploy "$DASHBOARD" --image "$IMAGE"

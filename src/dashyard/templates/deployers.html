@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}Deployers · dashyard{% endblock %}
+{% block main %}
+<h1>Deployers</h1>
+<p class="sub">Which GitHub repository may deploy which dashboard from its workflows. A workflow
+  proves which repository it is with GitHub's own token, so there is no secret to store on
+  either side. Leave out <code>ref</code> to allow any branch or tag.</p>
+{% if errors %}
+<div class="card errors" role="alert">
+  <strong>Not saved. Fix {{ "this" if errors | length == 1 else "these" }} and try again:</strong>
+  <ul>{% for e in errors %}<li class="mono">{{ e }}</li>{% endfor %}</ul>
+</div>
+{% endif %}
+<form method="post" action="/deployers">
+  <div class="card"><textarea name="yaml" aria-label="allowlist" spellcheck="false"
+    placeholder="sales:&#10;  - repository: my-org/sales-dashboard&#10;    ref: refs/heads/main">{{ yaml_text }}</textarea></div>
+  <p class="actions" style="margin-top: 14px"><button>Save</button>
+    {% if saved %}<span class="sub" style="margin: 0">Saved.</span>{% endif %}</p>
+</form>
+{% endblock %}

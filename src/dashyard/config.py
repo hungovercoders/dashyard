@@ -77,6 +77,13 @@ class Settings:
     oidc_groups_claim: str = field(
         default_factory=lambda: _env("DASHYARD_OIDC_GROUPS_CLAIM", "groups")
     )
+    # Deploys from GitHub Actions: workflows prove which repository they are with GitHub's
+    # own OpenID Connect token. Only the issuer is configurable (GitHub Enterprise Server).
+    github_issuer: str = field(
+        default_factory=lambda: _env(
+            "DASHYARD_GITHUB_ISSUER", "https://token.actions.githubusercontent.com"
+        )
+    )
     # Who may use the admin UI and API: people in any of these groups (comma-separated).
     admin_groups: str = field(default_factory=lambda: _env("DASHYARD_ADMIN_GROUPS", "admins"))
     # Signs dashyard's cookies. Unset = one is generated and kept in dashyard's bucket.
