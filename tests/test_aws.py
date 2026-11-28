@@ -1,0 +1,400 @@
+"""AWS mode, as far as it can be checked without an AWS account: the CloudFormation
+template the stack produces, and the Fargate runner against stand-ins for ECS and IAM.
+
+None of this proves a real deployment works. `task verify-aws` does that, against one.
+"""
+
+import json
+import sys
+from pathlib import Path
+
+import aws_cdk as cdk
+import pytest
+from aws_cdk.assertions import Match, Template
+from botocore.exceptions import ClientError
+
+from dashyard.config import Settings
+from dashyard.runner import NO_TIMEOUT, TIMEOUT_EXIT_CODE, FargateRunner, Job, data_policy
+
+sys.path.insert(0, str(Path(__file__).parent.parent / "infra"))
+from stack import DashyardStack, StackConfigError  # noqa: E402
+
+CONFIG = {
+    "domain": "dash.example.com",
+    "certificate_arn": "arn:aws:acm:eu-west-1:111122223333:certificate/abc",
+    "oidc_issuer": "https://id.example.com",
+    "oidc_client_id": "dashyard",
+}
+BOUNDARY = "arn:aws:iam::111122223333:policy/boundary"
+
+
+# --- the stack ------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def template() -> Template:
+    return Template.from_stack(DashyardStack(cdk.App(), "dashyard", **CONFIG))
+
+
+@pytest.mark.parametrize("missing", list(CONFIG))
+def test_the_stack_fails_clearly_without_a_domain_certificate_or_provider(missing):
+    with pytest.raises(StackConfigError) as e:
+        DashyardStack(cdk.App(), "dashyard", **{**CONFIG, missing: None})
+    assert f"-c {missing}=" in str(e.value)
+
+
+def test_the_stack_has_what_dashyard_needs(template):
+    template.resource_count_is("AWS::S3::Bucket", 1)
+    template.resource_count_is("AWS::ECR::Repository", 1)
+    template.resource_count_is("AWS::ECS::Cluster", 1)
+    template.resource_count_is("AWS::ECS::Service", 1)  # dashyard; dashboards are plain tasks
+    template.resource_count_is("AWS::ECS::TaskDefinition", 2)  # dashyard, and the template
+    template.resource_count_is("AWS::EC2::NatGateway", 0)
+    template.has_resource_properties(
+        "AWS::ElasticLoadBalancingV2::Listener",
+        {"Port": 443, "Certificates": [{"CertificateArn": CONFIG["certificate_arn"]}]},
+    )
+    template.has_resource_properties(
+        "AWS::S3::Bucket",
+        {
+            "PublicAccessBlockConfiguration": {
+                "BlockPublicAcls": True, "BlockPublicPolicy": True, "IgnorePublicAcls": True,
+                "RestrictPublicBuckets": True,
+            }
+        },
+    )  # fmt: skip
+    environment = {
+        e["Name"]: e["Value"]
+        for d in template.find_resources("AWS::ECS::TaskDefinition").values()
+        for c in d["Properties"]["ContainerDefinitions"]
+        for e in c.get("Environment", [])
+    }
+    assert environment["DASHYARD_MODE"] == "aws" and environment["DASHYARD_HTTPS"] == "true"
+    assert environment["DASHYARD_DOMAIN"] == "dash.example.com"
+    assert environment["DASHYARD_OIDC_ISSUER"] == "https://id.example.com"
+    for name in Settings.__dataclass_fields__:  # everything aws mode reads is provided
+        if name in ("account_id", "ecs_cluster", "task_template", "subnets",
+                    "dashboard_security_group", "dashboard_boundary_arn"):  # fmt: skip
+            assert f"DASHYARD_{name.upper()}" in environment
+    assert not any("SECRET" in name for name in environment)  # no secrets in the template
+
+
+def test_dashboard_tasks_accept_connections_from_dashyard_only(template):
+    groups = template.find_resources("AWS::EC2::SecurityGroup")
+    dashboards = next(
+        k for k, v in groups.items() if "dashboards" in v["Properties"]["GroupDescription"]
+    )
+    assert "SecurityGroupIngress" not in groups[dashboards]["Properties"]  # nothing inline
+    rules = template.find_resources("AWS::EC2::SecurityGroupIngress")
+    into_dashboards = [
+        r["Properties"] for r in rules.values()
+        if r["Properties"]["GroupId"]["Fn::GetAtt"][0] == dashboards
+    ]  # fmt: skip
+    assert len(into_dashboards) == 1
+    rule = into_dashboards[0]
+    assert "CidrIp" not in rule and "CidrIpv6" not in rule  # not from an address range
+    source = rule["SourceSecurityGroupId"]["Fn::GetAtt"][0]
+    assert "Dashyard" in source and source != dashboards  # dashyard's service group
+    # And that group is not the load balancer's: only dashyard's own tasks are in it.
+    service = next(iter(template.find_resources("AWS::ECS::Service").values()))
+    network = service["Properties"]["NetworkConfiguration"]["AwsvpcConfiguration"]
+    assert network["SecurityGroups"][0]["Fn::GetAtt"][0] == source
+
+
+def _statements(template: Template, logical_id_part: str) -> list[dict]:
+    found = []
+    for kind in ("AWS::IAM::Policy", "AWS::IAM::ManagedPolicy"):
+        for key, resource in template.find_resources(kind).items():
+            if logical_id_part in key:
+                found += resource["Properties"]["PolicyDocument"]["Statement"]
+    return found
+
+
+def test_the_boundary_caps_dashboards_at_read_only_s3(template):
+    allow, deny = _statements(template, "DashboardBoundary")
+    assert allow["Effect"] == "Allow" and allow["Resource"] == "*"
+    assert sorted(allow["Action"]) == ["s3:GetBucketLocation", "s3:GetObject", "s3:ListBucket"]
+    assert deny["Effect"] == "Deny" and deny["Action"] == "s3:*"  # never dashyard's own bucket
+    assert "State" in json.dumps(deny["Resource"])
+
+
+def test_dashyard_can_only_create_bounded_roles_and_reads_no_data(template):
+    statements = _statements(template, "DashyardTaskDefTaskRole")
+    by_action = {}
+    for statement in statements:
+        actions = (
+            statement["Action"] if isinstance(statement["Action"], list) else [statement["Action"]]
+        )
+        for action in actions:
+            by_action[action] = statement
+    for action in ("iam:CreateRole", "iam:PutRolePolicy"):
+        statement = by_action[action]
+        assert ":role/dashyard/*" in json.dumps(statement["Resource"])
+        assert "DashboardBoundary" in json.dumps(
+            statement["Condition"]["StringEquals"]["iam:PermissionsBoundary"]
+        )
+    for action in by_action:
+        if action.startswith("iam:") and action != "iam:PassRole":
+            assert ":role/dashyard/*" in json.dumps(by_action[action]["Resource"]), action
+    # Nothing that could lift the boundary, change who may assume a role, or attach a
+    # managed policy; and no IAM wildcard.
+    forbidden_actions = (
+        "iam:DeleteRolePermissionsBoundary",
+        "iam:PutRolePermissionsBoundary",
+        "iam:UpdateAssumeRolePolicy",
+        "iam:AttachRolePolicy",
+        "iam:*",
+        "*",
+    )
+    for forbidden in forbidden_actions:
+        assert forbidden not in by_action
+    assert by_action["iam:PassRole"]["Condition"] == {
+        "StringEquals": {"iam:PassedToService": "ecs-tasks.amazonaws.com"}
+    }
+    # Its S3 access is its own state bucket and nothing else.
+    for action, statement in by_action.items():
+        if action.startswith("s3:"):
+            resources = json.dumps(statement["Resource"])
+            assert "State" in resources and '"*"' not in resources
+
+
+def test_the_template_task_has_the_timeout_sidecar(template):
+    template.has_resource_properties(
+        "AWS::ECS::TaskDefinition",
+        {
+            "ContainerDefinitions": Match.array_with(
+                [Match.object_like({"Name": "dashboard", "Essential": True}),
+                 Match.object_like({"Name": "timeout", "Essential": True})]
+            )
+        },
+    )  # fmt: skip
+
+
+# --- the policy a dashboard's role gets -----------------------------------------------
+
+
+def test_the_data_policy_covers_exactly_the_declared_locations():
+    policy = data_policy(("s3://my-bucket/sales/", "s3://whole-bucket/"))
+    assert policy["Statement"] == [
+        {"Effect": "Allow", "Action": "s3:GetObject", "Resource": "arn:aws:s3:::my-bucket/sales/*"},
+        {
+            "Effect": "Allow",
+            "Action": "s3:ListBucket",
+            "Resource": "arn:aws:s3:::my-bucket",
+            "Condition": {"StringLike": {"s3:prefix": ["sales/", "sales/*"]}},
+        },
+        {"Effect": "Allow", "Action": "s3:GetBucketLocation", "Resource": "arn:aws:s3:::my-bucket"},
+        {"Effect": "Allow", "Action": "s3:GetObject", "Resource": "arn:aws:s3:::whole-bucket/*"},
+        {"Effect": "Allow", "Action": "s3:ListBucket", "Resource": "arn:aws:s3:::whole-bucket"},
+        {
+            "Effect": "Allow",
+            "Action": "s3:GetBucketLocation",
+            "Resource": "arn:aws:s3:::whole-bucket",
+        },
+    ]
+    actions = {s["Action"] for s in policy["Statement"]}
+    assert not any("Put" in a or "Delete" in a or "*" in a for a in actions)  # read only
+    assert data_policy(()) is None
+
+
+# --- the Fargate runner, against stand-ins ---------------------------------------------
+
+
+class _Exceptions:
+    ClientError = ClientError
+
+    class EntityAlreadyExistsException(Exception):
+        pass
+
+    class NoSuchEntityException(Exception):
+        pass
+
+
+class FakeIam:
+    exceptions = _Exceptions
+
+    def __init__(self):
+        self.roles: dict[str, dict] = {}
+        self.policies: dict[str, dict] = {}
+
+    def create_role(self, **kwargs):
+        if kwargs["RoleName"] in self.roles:
+            raise self.exceptions.EntityAlreadyExistsException()
+        arn = f"arn:aws:iam::111122223333:role{kwargs['Path']}{kwargs['RoleName']}"
+        self.roles[kwargs["RoleName"]] = {**kwargs, "Arn": arn}
+        return {"Role": {"Arn": arn}}
+
+    def get_role(self, RoleName):  # noqa: N803
+        return {"Role": self.roles[RoleName]}
+
+    def put_role_policy(self, RoleName, PolicyName, PolicyDocument):  # noqa: N803
+        self.policies[RoleName] = {PolicyName: json.loads(PolicyDocument)}
+
+    def delete_role_policy(self, RoleName, PolicyName):  # noqa: N803
+        if PolicyName not in self.policies.get(RoleName, {}):
+            raise self.exceptions.NoSuchEntityException()
+        del self.policies[RoleName]
+
+    def delete_role(self, RoleName):  # noqa: N803
+        if RoleName not in self.roles:
+            raise self.exceptions.NoSuchEntityException()
+        del self.roles[RoleName]
+
+
+class FakeEcs:
+    exceptions = _Exceptions
+
+    def __init__(self):
+        self.registered: list[dict] = []
+        self.ran: list[dict] = []
+        self.stopped: list[str] = []
+        self.tasks: dict[str, dict] = {}
+        self.not_assumable_yet = 0
+
+    def describe_task_definition(self, taskDefinition):  # noqa: N803
+        return {
+            "taskDefinition": {
+                "executionRoleArn": "arn:aws:iam::111122223333:role/execution",
+                "taskRoleArn": "arn:aws:iam::111122223333:role/template-placeholder",
+                "containerDefinitions": [
+                    {"name": "dashboard", "image": "busybox", "essential": True},
+                    {"name": "timeout", "image": "busybox", "essential": True},
+                ],
+            }
+        }
+
+    def register_task_definition(self, **kwargs):
+        self.registered.append(kwargs)
+        return {"taskDefinition": {"taskDefinitionArn": f"arn:taskdef/{kwargs['family']}:1"}}
+
+    def run_task(self, **kwargs):
+        if self.not_assumable_yet:
+            self.not_assumable_yet -= 1
+            error = {
+                "Code": "InvalidParameterException",
+                "Message": "ECS was unable to assume the role",
+            }
+            raise ClientError({"Error": error}, "RunTask")
+        self.ran.append(kwargs)
+        arn = f"arn:task/{len(self.ran)}"
+        self.tasks[arn] = {"lastStatus": "PROVISIONING", "containers": [], "attachments": []}
+        return {"tasks": [{"taskArn": arn}]}
+
+    def describe_tasks(self, cluster, tasks):
+        return {"tasks": [self.tasks[t] for t in tasks if t in self.tasks]}
+
+    def stop_task(self, cluster, task, reason):
+        self.stopped.append(task)
+
+
+@pytest.fixture
+def fargate(monkeypatch):
+    settings = Settings(
+        mode="aws", oidc_issuer="https://id.example.com", oidc_client_id="dashyard",
+        account_id="111122223333", ecs_cluster="cluster", task_template="template",
+        subnets="subnet-a,subnet-b", dashboard_security_group="sg-dashboards",
+        dashboard_boundary_arn=BOUNDARY,
+    )  # fmt: skip
+    monkeypatch.setattr("dashyard.runner.time.sleep", lambda _: None)
+    return FargateRunner(settings, ecs=FakeEcs(), iam=FakeIam())
+
+
+JOB = Job(
+    "sales", "repo:sales", 8501, 512, 1024, timeout_seconds=43200, data=("s3://my-bucket/sales/",)
+)
+
+
+def test_registering_creates_a_bounded_role_for_exactly_the_data(fargate):
+    arn = fargate.prepare(JOB)
+    assert arn == "arn:aws:iam::111122223333:role/dashyard/dashyard-sales"
+    role = fargate.iam.roles["dashyard-sales"]
+    assert role["Path"] == "/dashyard/" and role["PermissionsBoundary"] == BOUNDARY
+    trust = json.loads(role["AssumeRolePolicyDocument"])["Statement"][0]
+    assert trust["Principal"] == {"Service": "ecs-tasks.amazonaws.com"}
+    assert trust["Condition"] == {"StringEquals": {"aws:SourceAccount": "111122223333"}}
+    assert fargate.iam.policies["dashyard-sales"] == {"data": data_policy(JOB.data)}
+
+    # Changing the data replaces the policy; having none removes it.
+    moved = Job("sales", "repo:sales", 8501, 512, 1024, data=("s3://other/x/",))
+    assert fargate.prepare(moved) == arn
+    assert "other" in json.dumps(fargate.iam.policies["dashyard-sales"])
+    assert "my-bucket" not in json.dumps(fargate.iam.policies["dashyard-sales"])
+    fargate.prepare(Job("sales", "repo:sales", 8501, 512, 1024))
+    assert "dashyard-sales" not in fargate.iam.policies
+
+    fargate.forget("sales")
+    assert fargate.iam.roles == {}
+    fargate.forget("sales")  # harmless twice
+
+
+def test_starting_runs_the_image_unmodified_with_its_own_role_and_no_keys(fargate):
+    env = {"REGION_FILTER": "EMEA", "DASHYARD_NAME": "sales"}
+    handle = fargate.start(JOB, "i-1", env)
+    task_def = fargate.ecs.registered[0]
+    assert task_def["family"] == "dashyard-sales"
+    assert (task_def["cpu"], task_def["memory"]) == ("512", "1024")
+    assert task_def["taskRoleArn"].endswith(":role/dashyard/dashyard-sales")
+    main = task_def["containerDefinitions"][0]
+    assert main["image"] == "repo:sales"
+    assert main["portMappings"] == [{"containerPort": 8501, "protocol": "tcp"}]
+    assert "command" not in main and "entryPoint" not in main  # the image's own start-up
+
+    run = fargate.ecs.ran[0]
+    network = run["networkConfiguration"]["awsvpcConfiguration"]
+    assert network["securityGroups"] == ["sg-dashboards"]
+    assert network["subnets"] == ["subnet-a", "subnet-b"]
+    dashboard, timeout = run["overrides"]["containerOverrides"]
+    passed = {e["name"]: e["value"] for e in dashboard["environment"]}
+    assert passed == env  # credentials come from the task role, never as variables
+    assert timeout["environment"] == [{"name": "TIMEOUT_SECONDS", "value": "43200"}]
+
+    always_on = Job("ops", "repo:ops", 80, 256, 512, timeout_seconds=None)
+    fargate.start(always_on, "i-2", {})
+    limit = fargate.ecs.ran[1]["overrides"]["containerOverrides"][1]["environment"][0]["value"]
+    assert limit == NO_TIMEOUT
+    assert handle == "arn:task/1"
+
+
+def test_a_new_role_that_ecs_cannot_assume_yet_is_retried(fargate):
+    fargate.ecs.not_assumable_yet = 2
+    assert fargate.start(JOB, "i-1", {}) == "arn:task/1"
+    fargate.ecs.not_assumable_yet = 10
+    with pytest.raises(ClientError):
+        fargate.start(JOB, "i-2", {})
+
+
+def test_address_poll_and_stop(fargate):
+    handle = fargate.start(JOB, "i-1", {})
+    task = fargate.ecs.tasks[handle]
+    assert fargate.poll(handle).running and fargate.address(handle, 8501) is None
+    task["attachments"] = [{"details": [{"name": "privateIPv4Address", "value": "10.0.1.7"}]}]
+    task["lastStatus"] = "RUNNING"
+    assert fargate.address(handle, 8501) == "10.0.1.7:8501"
+
+    task["lastStatus"] = "STOPPED"
+    task["stoppedReason"] = "Essential container in task exited"
+    task["containers"] = [{"name": "dashboard", "exitCode": 1}, {"name": "timeout"}]
+    state = fargate.poll(handle)
+    assert (state.running, state.exit_code) == (False, 1) and "Essential" in state.detail
+    task["containers"] = [
+        {"name": "dashboard", "exitCode": 137},
+        {"name": "timeout", "exitCode": 124},
+    ]
+    assert fargate.poll(handle).exit_code == TIMEOUT_EXIT_CODE
+
+    fargate.stop(handle)
+    assert fargate.ecs.stopped == [handle]
+    assert fargate.poll("arn:task/unknown").gone
+
+
+def test_the_app_prepares_on_register_and_forgets_on_delete(admin, runner):
+    from conftest import dashboard_yaml, register
+
+    register(admin, dashboard_yaml("sales"))
+    assert runner.prepared[0].data == ("s3://some-data/sales/",)
+    register(admin, dashboard_yaml("sales"))  # unchanged: nothing to do
+    assert len(runner.prepared) == 1
+    register(admin, dashboard_yaml("sales", data=["s3://some-data/other/"]))
+    assert runner.prepared[1].data == ("s3://some-data/other/",)
+    admin.delete("/api/dashboards/sales")
+    assert runner.forgotten == ["sales"]

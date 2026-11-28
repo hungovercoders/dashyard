@@ -455,6 +455,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         """Save a dashboard.yaml. A running container is stopped so the next start uses it."""
         spec = contract.parse_dashboard(text, state_bucket=settings.bucket)
         if storage.get_dashboard_text(spec.name) != text:
+            runner.prepare(job_for(spec))  # in AWS: its role, limited to its data locations
             storage.put_dashboard(spec.name, text)
             specs.pop(spec.name, None)
             stop(spec.name, held=False)
@@ -464,6 +465,18 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         stop(name)
         storage.delete_dashboard(name)
         specs.pop(name, None)
+        runner.forget(name)
+
+    def job_for(spec: DashboardSpec) -> Job:
+        return Job(
+            name=spec.name,
+            image=spec.image,
+            port=spec.port,
+            cpu=spec.cpu,
+            memory=spec.memory,
+            timeout_seconds=None if spec.always_on else settings.max_run_seconds,
+            data=tuple(spec.data),
+        )
 
     # --- dashboards: the one container each -------------------------------------------
     # One instance per dashboard at a time: started when someone opens its address, reached
@@ -537,15 +550,6 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
                 port=spec.port,
                 started_at=datetime.now(UTC),
             )
-            job = Job(
-                name=spec.name,
-                image=spec.image,
-                port=spec.port,
-                cpu=spec.cpu,
-                memory=spec.memory,
-                timeout_seconds=None if spec.always_on else settings.max_run_seconds,
-                data=tuple(spec.data),
-            )
             env = {
                 **spec.env,
                 "AWS_REGION": settings.region,
@@ -555,7 +559,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
                 "DASHYARD_VIEWER_PUBLIC_KEY": auth.viewer_public_key,
             }
             try:
-                inst.handle = runner.start(job, inst.instance_id, env)
+                inst.handle = runner.start(job_for(spec), inst.instance_id, env)
             except Exception as e:  # noqa: BLE001 - any start failure is shown to the admin
                 inst.status, inst.error = "stopped", f"could not start: {e}"
                 inst.stopped_at = datetime.now(UTC)

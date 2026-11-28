@@ -1,0 +1,27 @@
+"""CDK entry point. Context is passed as -c name=value; see docs/deploy-aws.md.
+
+Required: domain, certificate_arn, oidc_issuer, oidc_client_id.
+Optional: oidc_groups_claim, admin_groups.
+"""
+
+import sys
+
+import aws_cdk as cdk
+from stack import DashyardStack, StackConfigError
+
+app = cdk.App()
+context = app.node.try_get_context
+try:
+    DashyardStack(
+        app,
+        "dashyard",
+        domain=context("domain"),
+        certificate_arn=context("certificate_arn"),
+        oidc_issuer=context("oidc_issuer"),
+        oidc_client_id=context("oidc_client_id"),
+        oidc_groups_claim=context("oidc_groups_claim"),
+        admin_groups=context("admin_groups"),
+    )
+except StackConfigError as e:
+    sys.exit(f"\ndashyard cannot be deployed yet:\n{e}\n")
+app.synth()

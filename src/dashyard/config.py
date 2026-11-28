@@ -52,6 +52,19 @@ class Settings:
         default_factory=lambda: _env("DASHYARD_EMULATOR_IMAGE", "dashyard-aws-emulator")
     )
 
+    # aws mode (all set by the CDK stack)
+    account_id: str = field(default_factory=lambda: _env("DASHYARD_ACCOUNT_ID"))
+    ecs_cluster: str = field(default_factory=lambda: _env("DASHYARD_ECS_CLUSTER"))
+    task_template: str = field(default_factory=lambda: _env("DASHYARD_TASK_TEMPLATE"))
+    subnets: str = field(default_factory=lambda: _env("DASHYARD_SUBNETS"))
+    dashboard_security_group: str = field(
+        default_factory=lambda: _env("DASHYARD_DASHBOARD_SECURITY_GROUP")
+    )
+    # Every dashboard's role is created with this permissions boundary.
+    dashboard_boundary_arn: str = field(
+        default_factory=lambda: _env("DASHYARD_DASHBOARD_BOUNDARY_ARN")
+    )
+
     # Sign-in with any OpenID Connect provider. Setting the issuer switches it on and
     # switches the local dev stub off.
     oidc_issuer: str = field(default_factory=lambda: _env("DASHYARD_OIDC_ISSUER"))

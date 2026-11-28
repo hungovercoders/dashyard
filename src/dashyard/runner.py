@@ -8,12 +8,16 @@ import json
 import os
 import subprocess
 import threading
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
 
+import boto3
+
 from .config import Settings
+from .contract import split_s3_uri
 
 TIMEOUT_EXIT_CODE = 124
 TIMEOUT_LABEL = "dashyard.timeout_seconds"
@@ -53,6 +57,13 @@ class Runner(Protocol):
     def stop(self, handle: str) -> None:
         """Stop the container now and forget it. Harmless if it has already gone."""
 
+    def prepare(self, job: Job) -> None:
+        """Called when a dashboard is registered or changed, before it is ever started:
+        set up whatever limits it to its data locations."""
+
+    def forget(self, name: str) -> None:
+        """Called when a dashboard is removed: undo ``prepare``."""
+
 
 class DockerRunner:
     """Local mode: ``docker run``, with the container's port published on a free local port.
@@ -70,6 +81,12 @@ class DockerRunner:
 
     def __init__(self, settings: Settings):
         self.settings = settings
+
+    def prepare(self, job: Job) -> None:
+        pass  # the emulator has no IAM: nothing to set up, and nothing is enforced
+
+    def forget(self, name: str) -> None:
+        pass
 
     def start(self, job: Job, instance_id: str, env: dict[str, str]) -> str:
         name = f"dashyard-{job.name}-{instance_id}"
@@ -184,7 +201,205 @@ def _docker_time(value: str) -> datetime | None:
     return datetime.fromisoformat(f"{head}.{(fraction + '000000')[:6]}+00:00")
 
 
+def data_policy(data: tuple[str, ...]) -> dict | None:
+    """The IAM policy that lets a dashboard read exactly its data locations.
+
+    Read and list only. Listing is limited to the declared folders too, so a dashboard
+    cannot even see the names of other objects in the same bucket. None if it has no data.
+    """
+    statements = []
+    for uri in data:
+        bucket, prefix = split_s3_uri(uri)
+        arn = f"arn:aws:s3:::{bucket}"
+        statements.append(
+            {"Effect": "Allow", "Action": "s3:GetObject", "Resource": f"{arn}/{prefix}*"}
+        )
+        listing = {"Effect": "Allow", "Action": "s3:ListBucket", "Resource": arn}
+        if prefix:
+            listing["Condition"] = {"StringLike": {"s3:prefix": [prefix, f"{prefix}*"]}}
+        statements.append(listing)
+        statements.append({"Effect": "Allow", "Action": "s3:GetBucketLocation", "Resource": arn})
+    return {"Version": "2012-10-17", "Statement": statements} if statements else None
+
+
+# A big number rather than "infinity", which not every `sleep` understands.
+NO_TIMEOUT = str(10 * 365 * 24 * 3600)
+
+
+class FargateRunner:
+    """AWS mode: ECS ``RunTask`` on Fargate, one IAM role per dashboard.
+
+    The stack owns a template task definition (logging, timeout sidecar). Images cannot be
+    overridden at RunTask time, so each start registers a revision of ``dashyard-<name>``
+    copied from the template with the dashboard's image, port, size and task role.
+
+    The task role is how a dashboard gets its S3 access: ``dashyard-<name>``, created by
+    ``prepare`` with a policy for exactly its data locations. ECS hands the container that
+    role's credentials and refreshes them, so nothing expires however long it runs. Every
+    such role carries the stack's permissions boundary (read-only S3, never dashyard's own
+    bucket); dashyard's own permissions do not let it create a role without it.
+    """
+
+    ROLE_PATH = "/dashyard/"
+    POLICY_NAME = "data"
+
+    def __init__(self, settings: Settings, ecs=None, iam=None):
+        self.settings = settings
+        self.ecs = ecs or boto3.client("ecs", region_name=settings.region)
+        self.iam = iam or boto3.client("iam", region_name=settings.region)
+
+    def _role_name(self, name: str) -> str:
+        return f"dashyard-{name}"
+
+    def prepare(self, job: Job) -> str:
+        """Create or update the dashboard's role. Returns its ARN."""
+        role_name = self._role_name(job.name)
+        trust = {
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Effect": "Allow",
+                    "Principal": {"Service": "ecs-tasks.amazonaws.com"},
+                    "Action": "sts:AssumeRole",
+                    "Condition": {"StringEquals": {"aws:SourceAccount": self.settings.account_id}},
+                }
+            ],
+        }
+        try:
+            arn = self.iam.create_role(
+                Path=self.ROLE_PATH,
+                RoleName=role_name,
+                AssumeRolePolicyDocument=json.dumps(trust),
+                PermissionsBoundary=self.settings.dashboard_boundary_arn,
+                Description=f"S3 read access for the dashyard dashboard '{job.name}'",
+                Tags=[{"Key": "dashyard:dashboard", "Value": job.name}],
+            )["Role"]["Arn"]
+        except self.iam.exceptions.EntityAlreadyExistsException:
+            arn = self.iam.get_role(RoleName=role_name)["Role"]["Arn"]
+        policy = data_policy(job.data)
+        if policy:
+            self.iam.put_role_policy(
+                RoleName=role_name, PolicyName=self.POLICY_NAME, PolicyDocument=json.dumps(policy)
+            )
+        else:
+            self._delete_policy(role_name)
+        return arn
+
+    def _delete_policy(self, role_name: str) -> None:
+        try:
+            self.iam.delete_role_policy(RoleName=role_name, PolicyName=self.POLICY_NAME)
+        except self.iam.exceptions.NoSuchEntityException:
+            pass
+
+    def forget(self, name: str) -> None:
+        role_name = self._role_name(name)
+        self._delete_policy(role_name)
+        try:
+            self.iam.delete_role(RoleName=role_name)
+        except self.iam.exceptions.NoSuchEntityException:
+            pass
+
+    def start(self, job: Job, instance_id: str, env: dict[str, str]) -> str:
+        role_arn = self.prepare(job)  # also brings the policy in line with the definition
+        template = self.ecs.describe_task_definition(taskDefinition=self.settings.task_template)[
+            "taskDefinition"
+        ]
+        containers = template["containerDefinitions"]
+        main = next(c for c in containers if c["name"] == "dashboard")
+        main["image"] = job.image
+        main["portMappings"] = [{"containerPort": job.port, "protocol": "tcp"}]
+        tags = [{"key": "dashyard:dashboard", "value": job.name}]
+        task_def = self.ecs.register_task_definition(
+            family=f"dashyard-{job.name}",
+            containerDefinitions=containers,
+            cpu=str(job.cpu),
+            memory=str(job.memory),
+            networkMode="awsvpc",
+            requiresCompatibilities=["FARGATE"],
+            executionRoleArn=template["executionRoleArn"],
+            taskRoleArn=role_arn,
+            runtimePlatform=template.get("runtimePlatform", {"operatingSystemFamily": "LINUX"}),
+            tags=tags,
+        )["taskDefinition"]["taskDefinitionArn"]
+        request = {
+            "cluster": self.settings.ecs_cluster,
+            "taskDefinition": task_def,
+            "launchType": "FARGATE",
+            "networkConfiguration": {
+                "awsvpcConfiguration": {
+                    "subnets": self.settings.subnets.split(","),
+                    # Inbound only from dashyard's own security group (see infra/stack.py).
+                    "securityGroups": [self.settings.dashboard_security_group],
+                    # For pulling the image without a NAT gateway; nothing can connect in.
+                    "assignPublicIp": "ENABLED",
+                }
+            },
+            "overrides": {
+                "containerOverrides": [
+                    {
+                        "name": "dashboard",
+                        "environment": [{"name": k, "value": v} for k, v in env.items()],
+                    },
+                    {
+                        "name": "timeout",
+                        "environment": [
+                            {
+                                "name": "TIMEOUT_SECONDS",
+                                "value": str(job.timeout_seconds or NO_TIMEOUT),
+                            }
+                        ],
+                    },
+                ]
+            },
+            "tags": [*tags, {"key": "dashyard:instance", "value": instance_id}],
+        }
+        # A role made a moment ago can take a few seconds to be usable by ECS.
+        for attempt in range(6):
+            try:
+                result = self.ecs.run_task(**request)
+                break
+            except self.ecs.exceptions.ClientError as e:
+                if "assume" not in str(e).lower() or attempt == 5:
+                    raise
+                time.sleep(3)
+        if not result["tasks"]:
+            reasons = "; ".join(f["reason"] for f in result.get("failures", [])) or "unknown"
+            raise RuntimeError(f"ECS did not start the task: {reasons}")
+        return result["tasks"][0]["taskArn"]
+
+    def _task(self, handle: str) -> dict | None:
+        result = self.ecs.describe_tasks(cluster=self.settings.ecs_cluster, tasks=[handle])
+        return result["tasks"][0] if result["tasks"] else None
+
+    def poll(self, handle: str) -> RunState:
+        task = self._task(handle)
+        if task is None:  # ECS forgets stopped tasks after about an hour
+            return RunState(False, None, "task no longer exists", gone=True)
+        if task["lastStatus"] != "STOPPED":
+            return RunState(True)
+        codes = {c["name"]: c.get("exitCode") for c in task["containers"]}
+        if codes.get("timeout") == TIMEOUT_EXIT_CODE:
+            return RunState(False, TIMEOUT_EXIT_CODE, "timed out")
+        reasons = [task.get("stoppedReason", "")]
+        reasons += [c.get("reason", "") for c in task["containers"] if c["name"] == "dashboard"]
+        return RunState(False, codes.get("dashboard"), "\n".join(r for r in reasons if r))
+
+    def address(self, handle: str, port: int) -> str | None:
+        task = self._task(handle)
+        for attachment in (task or {}).get("attachments", []):
+            for detail in attachment.get("details", []):
+                if detail["name"] == "privateIPv4Address":
+                    return f"{detail['value']}:{port}"
+        return None  # the task has no network interface yet
+
+    def stop(self, handle: str) -> None:
+        try:
+            self.ecs.stop_task(
+                cluster=self.settings.ecs_cluster, task=handle, reason="stopped by dashyard"
+            )
+        except self.ecs.exceptions.ClientError:
+            pass  # already gone
+
+
 def make_runner(settings: Settings) -> Runner:
-    if settings.is_aws:
-        raise NotImplementedError("the Fargate runner arrives with the AWS stack")
-    return DockerRunner(settings)
+    return FargateRunner(settings) if settings.is_aws else DockerRunner(settings)

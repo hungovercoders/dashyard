@@ -1,0 +1,292 @@
+"""The whole of dashyard in one stack.
+
+v0 tradeoff: everything runs in public subnets with public IPs, so there is no NAT gateway
+and no VPC endpoints to pay for. Nothing can connect in to a dashboard task except
+dashyard itself, but egress is open. Private subnets and egress controls are the next step.
+"""
+
+from pathlib import Path
+
+from aws_cdk import CfnOutput, Duration, RemovalPolicy, Stack
+from aws_cdk import aws_certificatemanager as acm
+from aws_cdk import aws_ec2 as ec2
+from aws_cdk import aws_ecr as ecr
+from aws_cdk import aws_ecr_assets as ecr_assets
+from aws_cdk import aws_ecs as ecs
+from aws_cdk import aws_ecs_patterns as ecs_patterns
+from aws_cdk import aws_elasticloadbalancingv2 as elbv2
+from aws_cdk import aws_iam as iam
+from aws_cdk import aws_logs as logs
+from aws_cdk import aws_s3 as s3
+from constructs import Construct
+
+ROOT = str(Path(__file__).parent.parent)
+BUSYBOX = "public.ecr.aws/docker/library/busybox:stable"
+ROLE_PATH = "/dashyard/"  # must match FargateRunner.ROLE_PATH
+
+
+class StackConfigError(ValueError):
+    pass
+
+
+class DashyardStack(Stack):
+    def __init__(
+        self,
+        scope: Construct,
+        id: str,
+        *,
+        domain: str | None,
+        certificate_arn: str | None,
+        oidc_issuer: str | None,
+        oidc_client_id: str | None,
+        oidc_groups_claim: str | None = None,
+        admin_groups: str | None = None,
+        **kwargs,
+    ) -> None:
+        super().__init__(scope, id, **kwargs)
+        missing = []
+        if not domain:
+            missing.append(
+                "  -c domain=dash.example.com\n"
+                "       the apps domain: dashboards are served at <name>.dash.example.com"
+            )
+        if not certificate_arn:
+            missing.append(
+                "  -c certificate_arn=arn:aws:acm:...\n"
+                "       an ACM certificate for *.<domain>, in this region. Every dashboard "
+                "gets its own host, so it must be a wildcard"
+            )
+        if not oidc_issuer:
+            missing.append(
+                "  -c oidc_issuer=https://...\n"
+                "       your OpenID Connect provider. There is no sign-in without one"
+            )
+        if not oidc_client_id:
+            missing.append(
+                "  -c oidc_client_id=...\n"
+                "       the client registered with that provider for dashyard"
+            )
+        if missing:
+            raise StackConfigError("\n".join(["these are required:", *missing]))
+
+        vpc = ec2.Vpc(
+            self,
+            "Vpc",
+            max_azs=2,
+            nat_gateways=0,
+            subnet_configuration=[
+                ec2.SubnetConfiguration(name="public", subnet_type=ec2.SubnetType.PUBLIC)
+            ],
+        )
+        # dashyard's own state: dashboard definitions, instance records, its signing secret.
+        state = s3.Bucket(
+            self,
+            "State",
+            block_public_access=s3.BlockPublicAccess.BLOCK_ALL,
+            encryption=s3.BucketEncryption.S3_MANAGED,
+            enforce_ssl=True,
+            removal_policy=RemovalPolicy.RETAIN,
+        )
+        repo = ecr.Repository(self, "Dashboards", removal_policy=RemovalPolicy.RETAIN)
+        cluster = ecs.Cluster(self, "Cluster", vpc=vpc)
+
+        # --- the task template ---------------------------------------------------------
+        # dashyard copies this for each dashboard, swapping in the image, port, size and
+        # the dashboard's own task role. What is fixed lives here, in IaC.
+        dashboard_logs = logs.LogGroup(
+            self,
+            "DashboardLogs",
+            retention=logs.RetentionDays.ONE_MONTH,
+            removal_policy=RemovalPolicy.DESTROY,
+        )
+        execution_role = iam.Role(
+            self,
+            "DashboardExecutionRole",
+            assumed_by=iam.ServicePrincipal("ecs-tasks.amazonaws.com"),
+        )
+        repo.grant_pull(execution_role)
+        template = ecs.FargateTaskDefinition(
+            self,
+            "DashboardTemplate",
+            cpu=256,
+            memory_limit_mib=512,
+            execution_role=execution_role,
+            # A placeholder with no permissions; each dashboard runs with its own role.
+            task_role=iam.Role(
+                self,
+                "TemplateTaskRole",
+                assumed_by=iam.ServicePrincipal("ecs-tasks.amazonaws.com"),
+            ),
+        )
+        template.add_container(
+            "dashboard",
+            image=ecs.ContainerImage.from_registry(BUSYBOX),  # placeholder, replaced per start
+            essential=True,
+            logging=ecs.LogDrivers.aws_logs(stream_prefix="dashboard", log_group=dashboard_logs),
+        )
+        # A backstop that does not depend on dashyard being alive: an essential sidecar that
+        # exits after TIMEOUT_SECONDS, which makes ECS stop the whole task.
+        template.add_container(
+            "timeout",
+            image=ecs.ContainerImage.from_registry(BUSYBOX),
+            essential=True,
+            readonly_root_filesystem=True,
+            memory_reservation_mib=16,
+            environment={"TIMEOUT_SECONDS": "43200"},
+            # The trap lets it stop at once when ECS ends the task; without it, PID 1 ignores
+            # SIGTERM and every stop would linger for the 30s stop timeout.
+            command=[
+                "sh",
+                "-c",
+                'trap "exit 0" TERM; sleep "$TIMEOUT_SECONDS" & wait $!; exit 124',
+            ],
+        )
+        # No public ingress: the only inbound rule is added below, from dashyard's own group.
+        dashboard_security_group = ec2.SecurityGroup(
+            self,
+            "DashboardSecurityGroup",
+            vpc=vpc,
+            description="dashyard dashboards: inbound from dashyard only",
+            allow_all_outbound=True,
+        )
+
+        # --- what a dashboard's role can ever be allowed ---------------------------------
+        # dashyard creates one role per dashboard, with a policy for its data locations.
+        # This boundary caps every one of them, whatever policy it is given: read-only S3,
+        # and never dashyard's own bucket.
+        boundary = iam.ManagedPolicy(
+            self,
+            "DashboardBoundary",
+            description="The most a dashyard dashboard's role may be allowed: read-only S3",
+            statements=[
+                iam.PolicyStatement(
+                    actions=["s3:GetObject", "s3:ListBucket", "s3:GetBucketLocation"],
+                    resources=["*"],
+                ),
+                iam.PolicyStatement(
+                    effect=iam.Effect.DENY,
+                    actions=["s3:*"],
+                    resources=[state.bucket_arn, state.arn_for_objects("*")],
+                ),
+            ],
+        )
+
+        # --- dashyard itself -----------------------------------------------------------
+        certificate = acm.Certificate.from_certificate_arn(self, "Certificate", certificate_arn)
+        service = ecs_patterns.ApplicationLoadBalancedFargateService(
+            self,
+            "Dashyard",
+            cluster=cluster,
+            cpu=512,
+            memory_limit_mib=1024,
+            desired_count=1,  # idle tracking is in memory: exactly one instance in v0
+            min_healthy_percent=100,
+            circuit_breaker=ecs.DeploymentCircuitBreaker(rollback=True),
+            assign_public_ip=True,
+            task_subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PUBLIC),
+            public_load_balancer=True,
+            certificate=certificate,
+            protocol=elbv2.ApplicationProtocol.HTTPS,
+            redirect_http=True,
+            # Dashboards hold WebSockets open; the default of 60 seconds would cut quiet ones.
+            idle_timeout=Duration.seconds(600),
+            task_image_options=ecs_patterns.ApplicationLoadBalancedTaskImageOptions(
+                image=ecs.ContainerImage.from_asset(
+                    ROOT,
+                    platform=ecr_assets.Platform.LINUX_AMD64,
+                    exclude=["cdk.out", ".venv", ".git", "node_modules", ".emulator", "docs"],
+                ),
+                container_port=8000,
+                environment={
+                    "DASHYARD_MODE": "aws",
+                    "DASHYARD_BUCKET": state.bucket_name,
+                    "AWS_REGION": self.region,
+                    "DASHYARD_ACCOUNT_ID": self.account,
+                    "DASHYARD_DOMAIN": domain,
+                    "DASHYARD_HTTPS": "true",
+                    "DASHYARD_OIDC_ISSUER": oidc_issuer,
+                    "DASHYARD_OIDC_CLIENT_ID": oidc_client_id,
+                    "DASHYARD_OIDC_GROUPS_CLAIM": oidc_groups_claim or "groups",
+                    "DASHYARD_ADMIN_GROUPS": admin_groups or "admins",
+                    "DASHYARD_ECS_CLUSTER": cluster.cluster_name,
+                    "DASHYARD_TASK_TEMPLATE": template.family,
+                    "DASHYARD_SUBNETS": ",".join(s.subnet_id for s in vpc.public_subnets),
+                    "DASHYARD_DASHBOARD_SECURITY_GROUP": (
+                        dashboard_security_group.security_group_id
+                    ),
+                    "DASHYARD_DASHBOARD_BOUNDARY_ARN": boundary.managed_policy_arn,
+                },
+            ),
+        )
+        service.target_group.configure_health_check(path="/healthz")
+        # A dashboard listens on whatever port its image uses, so: any TCP port, but only
+        # from dashyard's own security group.
+        dashboard_security_group.connections.allow_from(
+            service.service, ec2.Port.all_tcp(), "dashyard's proxy"
+        )
+
+        # dashyard's own role: its state bucket, running dashboard tasks, and managing the
+        # dashboards' roles. It has no access to any dashboard's data.
+        role = service.task_definition.task_role
+        state.grant_read_write(role)
+        role.add_to_principal_policy(
+            iam.PolicyStatement(
+                actions=["ecs:RegisterTaskDefinition", "ecs:DescribeTaskDefinition"],
+                resources=["*"],  # these actions do not support resource-level permissions
+            )
+        )
+        role.add_to_principal_policy(
+            iam.PolicyStatement(
+                actions=["ecs:RunTask", "ecs:DescribeTasks", "ecs:StopTask"],
+                resources=["*"],
+                conditions={"ArnEquals": {"ecs:cluster": cluster.cluster_arn}},
+            )
+        )
+        role.add_to_principal_policy(
+            iam.PolicyStatement(  # tag-on-create only
+                actions=["ecs:TagResource"],
+                resources=["*"],
+                conditions={
+                    "StringEquals": {"ecs:CreateAction": ["RunTask", "RegisterTaskDefinition"]}
+                },
+            )
+        )
+        dashboard_roles = self.format_arn(
+            service="iam", region="", resource="role", resource_name=f"{ROLE_PATH[1:]}*"
+        )
+        with_boundary = {"StringEquals": {"iam:PermissionsBoundary": boundary.managed_policy_arn}}
+        role.add_to_principal_policy(
+            iam.PolicyStatement(
+                # Only under /dashyard/, and only with the boundary attached: dashyard cannot
+                # make a role that is allowed more than read-only S3, nor widen one later.
+                actions=["iam:CreateRole", "iam:PutRolePolicy"],
+                resources=[dashboard_roles],
+                conditions=with_boundary,
+            )
+        )
+        role.add_to_principal_policy(
+            iam.PolicyStatement(
+                actions=["iam:GetRole", "iam:TagRole", "iam:DeleteRolePolicy", "iam:DeleteRole"],
+                resources=[dashboard_roles],
+            )
+        )
+        role.add_to_principal_policy(
+            iam.PolicyStatement(
+                actions=["iam:PassRole"],
+                resources=[dashboard_roles, execution_role.role_arn],
+                conditions={"StringEquals": {"iam:PassedToService": "ecs-tasks.amazonaws.com"}},
+            )
+        )
+
+        CfnOutput(self, "AdminUrl", value=f"https://admin.{domain}")
+        CfnOutput(self, "SignInRedirectUri", value=f"https://login.{domain}/auth/callback")
+        # Point *.<domain> at this (a CNAME, or an alias record in Route 53).
+        CfnOutput(self, "LoadBalancerDnsName", value=service.load_balancer.load_balancer_dns_name)
+        CfnOutput(self, "StateBucketName", value=state.bucket_name)
+        CfnOutput(self, "EcrRepositoryUri", value=repo.repository_uri)
+        CfnOutput(self, "DashboardLogGroup", value=dashboard_logs.log_group_name)
+        CfnOutput(self, "DashboardBoundaryArn", value=boundary.managed_policy_arn)
+        CfnOutput(
+            self, "DashboardSecurityGroupId", value=dashboard_security_group.security_group_id
+        )
+        CfnOutput(self, "ClusterName", value=cluster.cluster_name)

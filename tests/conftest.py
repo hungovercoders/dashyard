@@ -88,10 +88,18 @@ class FakeRunner:
 
     def __init__(self):
         self.started: list[dict] = []
+        self.prepared: list = []
+        self.forgotten: list[str] = []
         self.states: dict[str, RunState] = {}
         self.apps: dict[str, FakeApp] = {}
         self.app_ready = True
         self.fail_start: str | None = None
+
+    def prepare(self, job):
+        self.prepared.append(job)
+
+    def forget(self, name):
+        self.forgotten.append(name)
 
     def start(self, job, instance_id, env):
         if self.fail_start:
