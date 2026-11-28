@@ -88,7 +88,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--connect", default=os.environ.get("DASHYARD_CONNECT", "127.0.0.1:8000"))
     parser.add_argument("--domain", default=os.environ.get("DASHYARD_DOMAIN", "localhost:8000"))
+    parser.add_argument("--seed-only", action="store_true", help="only write the example data")
     args = parser.parse_args()
+    if args.seed_only:
+        return seed()
 
     args.token = os.environ.get("DASHYARD_TOKEN")
     if not args.token:

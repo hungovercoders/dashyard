@@ -1,0 +1,153 @@
+# Sign-in
+
+Nobody reaches a dashboard, the admin UI or the API without signing in. dashyard does not
+keep passwords: people sign in with your OpenID Connect provider (Okta, Entra ID,
+Keycloak, Google, Cognito, ...), and what they may see is decided by the groups the
+provider says they are in.
+
+## Locally: the dev stub
+
+With no provider configured, dashyard signs everyone in as one made-up person. This only
+exists in local mode; dashyard refuses to start in AWS mode without a provider.
+
+| Variable | Default | |
+| --- | --- | --- |
+| `DASHYARD_DEV_EMAIL` | `dev@localhost` | who everyone is |
+| `DASHYARD_DEV_GROUPS` | `admins,analysts` | the groups they are in |
+
+Run `DASHYARD_DEV_GROUPS=analysts task up` to see dashyard as someone who is not an
+administrator.
+
+## With a provider
+
+Register dashyard with your provider as a web application:
+
+- **Redirect URI:** `https://login.<apps domain>/auth/callback`
+  (locally `http://login.localhost:8000/auth/callback`). One URI, however many dashboards.
+- **Flow:** authorization code with PKCE. A public client (no secret) is enough.
+- **Claims:** the ID token must carry the person's groups. Most providers need to be
+  told to include them.
+
+Then configure dashyard:
+
+| Variable | Default | |
+| --- | --- | --- |
+| `DASHYARD_OIDC_ISSUER` | | The provider's issuer URL. Setting it turns the dev stub off. |
+| `DASHYARD_OIDC_CLIENT_ID` | | The client you registered. |
+| `DASHYARD_OIDC_CLIENT_SECRET` | | Only if your provider insists on one. In AWS it would sit in the task definition as plain text; prefer a public client. |
+| `DASHYARD_OIDC_GROUPS_CLAIM` | `groups` | The ID token claim listing groups (a list, or one string). Cognito: `cognito:groups`. |
+| `DASHYARD_OIDC_SCOPES` | `openid email profile` | Add what your provider needs to release groups. |
+| `DASHYARD_ADMIN_GROUPS` | `admins` | Comma-separated. Members may use the admin UI and API. |
+| `DASHYARD_SESSION_HOURS` | `8` | How long a session lasts. |
+| `DASHYARD_SESSION_SECRET` | | Signs dashyard's tokens. Unset, one is generated and kept in dashyard's bucket. |
+
+dashyard reads the provider's discovery document, accepts only ID tokens signed with the
+provider's published keys (never a shared-secret algorithm), and checks issuer, audience,
+expiry and nonce.
+
+Being an administrator does not let you view dashboards, and the other way round. Each
+is its own list of groups.
+
+## What happens when someone opens a dashboard
+
+```
+browser                sales.<domain>           login.<domain>            provider
+   | GET /                  |                        |                        |
+   |----------------------->| no session             |                        |
+   |<-- 303, sets a "pending" cookie ---------------->|                        |
+   | GET /login?app=sales&state=...                  |                        |
+   |------------------------------------------------>| not signed in          |
+   |<-- 303 ---------------------------------------------------------------->|
+   |                      (signs in)                                         |
+   |<-- 303 /auth/callback?code=... ------------------------------------------|
+   |------------------------------------------------>| checks the token,      |
+   |                                                 | checks groups against  |
+   |                                                 | sales' access.groups   |
+   |<-- 303 sales.<domain>/_dashyard/session?ticket=...                       |
+   |----------------------->| ticket is for "sales" and for this browser      |
+   |<-- 303 /, sets the session cookie               |                        |
+   | GET /  --------------->| forwards to the container                       |
+```
+
+- The **sign-in host** remembers you (a cookie of its own), so opening a second
+  dashboard does not involve the provider again. It still checks your groups against
+  that dashboard and issues a separate ticket.
+- The **ticket** lives one minute, names one dashboard, and only works in the browser
+  that started the sign-in (it must match that browser's "pending" cookie).
+- The **session cookie** belongs to one host. It has no `Domain` attribute, is
+  `HttpOnly` and `SameSite=Lax`, and over HTTPS is `Secure` and named
+  `__Host-dashyard`, a prefix that makes browsers refuse it from any other host.
+- If you are not in one of the dashboard's groups you are told so on the sign-in host,
+  and never sent back with a ticket.
+- Groups are checked again on every request, against the dashboard's current
+  `access.groups`. Changing them shuts out people who are already signed in. (The groups
+  themselves are as of sign-in: leaving a group at the provider takes effect when the
+  session ends.)
+
+Signing out (`/_dashyard/logout` on any host) ends that host's session and the central
+one. Other dashboards you opened stay open until their sessions end.
+
+## What keeps dashboards apart
+
+Dashboards are other people's code, served under one domain. Browsers treat sibling
+subdomains as the same "site", so `SameSite` cookies do nothing between them. dashyard
+does not rely on it:
+
+| Risk | What stops it |
+| --- | --- |
+| A request reaches a container without sign-in | The gateway forwards nothing without a valid session for that dashboard. An unauthenticated visit does not even start the container. |
+| A session for one dashboard is used on another | Each session token names its dashboard; any other host rejects it. So does the admin host, and the sign-in host. |
+| A container steals the viewer's session | The container never receives it: dashyard's cookies and any `Authorization` header are removed before forwarding, and the cookie is `HttpOnly`. |
+| One dashboard's page calls another dashboard, or the admin API, with the viewer's cookies | Refused by `Origin` and `Sec-Fetch-Site`, for every host: state-changing requests, cross-origin reads, WebSockets and framing. Only a top-level navigation (a link) may cross origins. |
+| A container plants a cookie on its neighbours | `Set-Cookie` with a `Domain` other than the dashboard's own host is dropped, as are cookies named like dashyard's. Over HTTPS the `__Host-` prefix also stops scripts doing it. |
+| A dashboard is registered as `login` or `admin` | Reserved names: `login`, `auth`, `admin`, `www`, `api`. |
+| Someone forges the "who is looking" header | Anything starting `X-Dashyard-` from the browser is removed; dashyard's own is signed. |
+
+Each of these has a test in `tests/test_security.py`.
+
+Known limits: over plain HTTP (local development) there is no `__Host-` prefix, so a
+script on one dashboard could plant a cookie for the parent domain; use HTTPS for
+anything real. And dashyard does not rewrite the pages a container serves, so a
+dashboard can still link or redirect you anywhere.
+
+## Telling the container who is looking
+
+Every forwarded request carries `X-Dashyard-Viewer`: a JWT signed by dashyard (ES256)
+that expires after five minutes.
+
+```json
+{"iss": "dashyard", "aud": "sales", "sub": "...", "email": "ann@example.com",
+ "groups": ["analysts", "emea"], "iat": 1767225600, "exp": 1767225900}
+```
+
+The container gets the public key to check it with in `DASHYARD_VIEWER_PUBLIC_KEY` (PEM),
+and its own name, the expected audience, in `DASHYARD_NAME`. It holds nothing it could
+sign one with. Using the header is optional.
+
+```python
+import os, jwt  # PyJWT with the "crypto" extra
+
+viewer = jwt.decode(
+    request.headers["X-Dashyard-Viewer"],
+    os.environ["DASHYARD_VIEWER_PUBLIC_KEY"],
+    algorithms=["ES256"],
+    audience=os.environ["DASHYARD_NAME"],
+    issuer="dashyard",
+)
+```
+
+For a WebSocket the header is on the handshake only, so frameworks that keep one
+connection open (Streamlit does) should check it once when the session starts and
+remember the answer. `examples/sales/app.py` does exactly that.
+
+## API callers
+
+The JSON API on `admin.<domain>` takes `Authorization: Bearer <token>`:
+
+- an ID token from your provider, for someone in the admin groups;
+- locally, a dev token from `POST /dev/token`;
+- from GitHub Actions, the workflow's own GitHub token, which can deploy the dashboards
+  its repository is listed for and do nothing else. See
+  [deploying from GitHub Actions](deploy-aws.md#deploying-dashboards-from-github-actions).
+
+A token is never a way in to a dashboard itself.

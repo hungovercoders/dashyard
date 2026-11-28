@@ -44,6 +44,11 @@ tasks:
     cmds:
       - docker build {{.DOCKER_BUILD_FLAGS}} --build-arg BASE_IMAGE={{.BASE_IMAGE}} -t {{.EXAMPLE_IMAGE}}:latest examples/sales
 
+  seed-example:
+    desc: Write the example Parquet data into the emulator's S3 (s3://dashyard-demo/sales/)
+    deps: [build-example]
+    cmds: [uv run python scripts/demo.py --seed-only]
+
   demo:
     desc: Seed example data, register the example dashboard and open it (needs `task up`)
     deps: [build-example]
