@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block title %}Dashboards · dashyard{% endblock %}
+{% block main %}
+<div class="row">
+  <div><h1>Dashboards</h1>
+  <p class="sub">Containers hosted here. Each runs only while someone is looking at it.</p></div>
+  <a class="button" href="/register">Register dashboard</a>
+</div>
+<div class="card scroll">
+  {% if dashboards %}
+  <table>
+    <tr><th>Name</th><th>State</th><th>Address</th><th>Image</th><th>Who may view</th></tr>
+    {% for d in dashboards %}
+    <tr>
+      <td><a href="/dashboards/{{ d.name }}">{{ d.name }}</a></td>
+      <td>{% if d.error %}<span class="status failed">failed</span>
+          {% else %}<span class="status {{ d.status }}">{{ d.status }}</span>{% endif %}
+          {% if d.always_on %}<span class="sub"> · always on</span>{% endif %}</td>
+      <td><a href="{{ d.url }}" target="_blank" rel="noopener">{{ d.url }}</a></td>
+      <td class="mono">{{ d.image }}</td>
+      <td>{{ d.access.groups | join(", ") }}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% else %}
+  <div class="empty">No dashboards yet. <a href="/register">Register one</a>, or run
+    <code>task demo</code> for the example.</div>
+  {% endif %}
+</div>
+{% endblock %}

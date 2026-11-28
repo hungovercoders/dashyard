@@ -1,0 +1,209 @@
+"""The dashboard contract: dashboard.yaml, the instance record, and the S3 layout.
+
+See docs/dashboard-contract.md. Validation reports every problem at once, in plain words.
+"""
+
+import re
+import secrets
+from datetime import UTC, datetime
+from typing import Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+
+# The name becomes a DNS label (sales.<apps domain>), a container name and part of an IAM
+# role name, so it is kept short and plain.
+NAME = r"^[a-z]([a-z0-9-]{0,38}[a-z0-9])?$"
+NAME_RE = re.compile(NAME)
+# Hosts dashyard keeps for itself, now or later. A dashboard may not take them.
+RESERVED_NAMES = frozenset({"login", "auth", "admin", "www", "api"})
+BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
+# Characters S3 documents as safe in keys. Notably no "*", "?" or "$": a data location ends
+# up in an IAM policy, where those would mean something.
+PREFIX_RE = re.compile(r"^[A-Za-z0-9!_.'()/=+@, -]*$")
+ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# dashyard sets these itself; a dashboard.yaml may not override them.
+RESERVED_ENV = ("AWS_", "DASHYARD_")
+SECRET_WORDS = ("PASSWORD", "PASSWD", "SECRET", "TOKEN", "API_KEY", "APIKEY", "PRIVATE_KEY",
+                "ACCESS_KEY", "CREDENTIAL")  # fmt: skip
+
+# Fargate task sizes: cpu units -> allowed memory (MiB). Enforced locally too, so a
+# dashboard that validates on a laptop also runs in AWS.
+FARGATE_SIZES: dict[int, range] = {
+    256: range(512, 2049, 512),
+    512: range(1024, 4097, 1024),
+    1024: range(2048, 8193, 1024),
+    2048: range(4096, 16385, 1024),
+    4096: range(8192, 30721, 1024),
+}
+
+
+class ContractError(ValueError):
+    """A dashboard.yaml broke the contract. ``errors`` is a list of plain messages."""
+
+    def __init__(self, errors: list[str]):
+        self.errors = errors
+        super().__init__("; ".join(errors))
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class Access(_Strict):
+    # Who may view the dashboard: anyone whose sign-in token lists one of these groups.
+    groups: list[str] = Field(min_length=1)
+
+    @field_validator("groups")
+    @classmethod
+    def _groups(cls, v: list[str]) -> list[str]:
+        for group in v:
+            if not group or group != group.strip() or len(group) > 256:
+                raise ValueError(f"{group!r} is not a usable group name")
+        return v
+
+
+def split_s3_uri(uri: str) -> tuple[str, str]:
+    """``s3://bucket/some/prefix/`` -> ``("bucket", "some/prefix/")``."""
+    bucket, _, prefix = uri.removeprefix("s3://").partition("/")
+    return bucket, prefix
+
+
+class DashboardSpec(_Strict):
+    name: str
+    image: str = Field(pattern=r"^\S+$", max_length=255)
+    port: int = Field(ge=1, le=65535)
+    data: list[str] = Field(default_factory=list, max_length=20)
+    access: Access
+    cpu: int = 256
+    memory: int = 512
+    # Stopped after this long with no requests and no open WebSocket.
+    idle_timeout_seconds: int = Field(default=300, ge=60, le=86400)
+    always_on: bool = False
+    env: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, v: str) -> str:
+        if not NAME_RE.fullmatch(v):
+            raise ValueError(
+                "must be 1-40 characters: lowercase letters, digits and hyphens, starting "
+                "with a letter and not ending with a hyphen (it becomes a subdomain)"
+            )
+        if v in RESERVED_NAMES:
+            raise ValueError(f"'{v}' is reserved by dashyard; choose another name")
+        return v
+
+    @field_validator("data")
+    @classmethod
+    def _data(cls, v: list[str]) -> list[str]:
+        for uri in v:
+            bucket, prefix = split_s3_uri(uri)
+            if not uri.startswith("s3://") or not BUCKET_RE.fullmatch(bucket):
+                raise ValueError(f"{uri!r} is not an S3 location like s3://my-bucket/sales/")
+            if prefix and not prefix.endswith("/"):
+                raise ValueError(
+                    f"{uri!r} must end with '/': a location is a folder, so that "
+                    "'sales/' does not also cover 'sales-private/'"
+                )
+            if not PREFIX_RE.fullmatch(prefix):
+                raise ValueError(
+                    f"{uri!r} has characters that are not allowed in a data location "
+                    "(wildcards such as * and ? are not supported)"
+                )
+        return v
+
+    @field_validator("env", mode="before")
+    @classmethod
+    def _env_values(cls, v):
+        # YAML reads `LIMIT: 5` as a number; a container only ever sees text.
+        if isinstance(v, dict):
+            return {k: str(x) if type(x) in (int, float) else x for k, x in v.items()}
+        return v
+
+    @field_validator("env")
+    @classmethod
+    def _env(cls, v: dict[str, str]) -> dict[str, str]:
+        for name in v:
+            upper = name.upper()
+            if not ENV_NAME_RE.fullmatch(name):
+                raise ValueError(f"{name!r} is not a valid environment variable name")
+            if upper.startswith(RESERVED_ENV):
+                raise ValueError(f"{name} is set by dashyard and cannot be overridden")
+            if any(word in upper for word in SECRET_WORDS):
+                raise ValueError(
+                    f"{name} looks like a secret. dashyard v0 has no secrets management: "
+                    "env values are stored and shown as plain text"
+                )
+        return v
+
+    @model_validator(mode="after")
+    def _size(self) -> "DashboardSpec":
+        if self.cpu not in FARGATE_SIZES:
+            raise ValueError(f"cpu must be one of {sorted(FARGATE_SIZES)} (Fargate CPU units)")
+        allowed = FARGATE_SIZES[self.cpu]
+        if self.memory not in allowed:
+            raise ValueError(
+                f"memory {self.memory} is not valid for cpu {self.cpu}: use "
+                f"{allowed.start}-{allowed.stop - 1} MiB in steps of {allowed.step}"
+            )
+        return self
+
+
+class Instance(BaseModel):
+    """A dashboard's running (or last) container. Stored at dashboards/{name}/instance.json."""
+
+    name: str
+    status: Literal["starting", "running", "stopped"]
+    instance_id: str
+    port: int  # the port the container listens on, from dashboard.yaml when it started
+    started_at: datetime
+    stopped_at: datetime | None = None
+    handle: str | None = None  # runner's reference: container name or task ARN
+    address: str | None = None  # host:port dashyard proxies to, once known
+    error: str | None = None  # why it stopped, if it did not stop on purpose
+    held: bool = False  # stopped by an admin: an always_on dashboard is not restarted
+
+
+def _messages(e: ValidationError) -> list[str]:
+    out = []
+    for err in e.errors():
+        loc = ".".join(str(p) for p in err["loc"])
+        msg = err["msg"].removeprefix("Value error, ")
+        out.append(f"{loc}: {msg}" if loc else msg)
+    return out
+
+
+def parse_dashboard(text: str, *, state_bucket: str | None = None) -> DashboardSpec:
+    """Validate a dashboard.yaml. Raises ContractError listing everything wrong with it."""
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as e:
+        raise ContractError([f"not valid YAML: {e}"]) from e
+    if not isinstance(data, dict):
+        raise ContractError(["dashboard.yaml must be a mapping with name, image, port and access"])
+    try:
+        spec = DashboardSpec.model_validate(data)
+    except ValidationError as e:
+        raise ContractError(_messages(e)) from e
+    if state_bucket and any(split_s3_uri(uri)[0] == state_bucket for uri in spec.data):
+        raise ContractError(
+            [f"data: s3://{state_bucket}/ is dashyard's own bucket; a dashboard may not read it"]
+        )
+    return spec
+
+
+def new_instance_id() -> str:
+    """Sortable by start time; lowercase so it is safe in container names and tags."""
+    return f"{datetime.now(UTC):%Y%m%dt%H%M%Sz}-{secrets.token_hex(4)}"
+
+
+DASHBOARDS_PREFIX = "dashboards/"
+
+
+def dashboard_key(name: str) -> str:
+    return f"{DASHBOARDS_PREFIX}{name}/dashboard.yaml"
+
+
+def instance_key(name: str) -> str:
+    return f"{DASHBOARDS_PREFIX}{name}/instance.json"

@@ -1,0 +1,14 @@
+name: sales
+image: dashyard-example-sales:latest
+port: 8501                       # Streamlit's usual port
+data:
+  - s3://dashyard-demo/sales/
+access:
+  groups: [analysts]
+cpu: 256
+memory: 512
+idle_timeout_seconds: 300
+always_on: false
+env:
+  DATA_URI: s3://dashyard-demo/sales/   # where app.py looks; its own setting, not dashyard's
+  REGION_FILTER: EMEA

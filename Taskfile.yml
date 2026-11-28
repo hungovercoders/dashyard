@@ -1,0 +1,67 @@
+version: "3"
+
+vars:
+  EXAMPLE_IMAGE: dashyard-example-sales
+  # Override to dodge Docker Hub rate limits, e.g. public.ecr.aws/docker/library/python:3.12-slim
+  BASE_IMAGE: '{{.BASE_IMAGE | default "python:3.12-slim"}}'
+  EMULATOR_BASE_IMAGE: '{{.EMULATOR_BASE_IMAGE | default "amazonlinux:2023"}}'
+  # Extra `docker build` flags, e.g. "--network host" behind a proxy.
+  DOCKER_BUILD_FLAGS: '{{.DOCKER_BUILD_FLAGS | default ""}}'
+
+tasks:
+  default:
+    cmds: [task --list]
+    silent: true
+
+  setup:
+    desc: Install Python dependencies
+    cmds: [uv sync]
+
+  emulator:
+    desc: Build and start the AWS Emulator (used for local S3) in the background
+    env:
+      UID_GID:
+        sh: echo "$(id -u):$(id -g)"
+    cmds:
+      - mkdir -p .emulator
+      - docker build {{.DOCKER_BUILD_FLAGS}} --build-arg BASE_IMAGE={{.EMULATOR_BASE_IMAGE}} -t dashyard-aws-emulator emulator
+      - docker compose up -d --wait aws
+
+  up:
+    desc: Start the AWS Emulator and dashyard on http://admin.localhost:8000
+    deps: [setup, emulator]
+    cmds:
+      - uv run uvicorn --factory dashyard.app:create_app --host 127.0.0.1 --port 8000
+
+  down:
+    desc: Stop the dashboards and the AWS Emulator (its data is in memory, so this clears it)
+    cmds:
+      - docker ps -aq --filter label=dashyard.dashboard | xargs -r docker rm --force
+      - docker compose down
+
+  build-example:
+    desc: Build the example Streamlit dashboard image locally
+    cmds:
+      - docker build {{.DOCKER_BUILD_FLAGS}} --build-arg BASE_IMAGE={{.BASE_IMAGE}} -t {{.EXAMPLE_IMAGE}}:latest examples/sales
+
+  demo:
+    desc: Seed example data, register the example dashboard and open it (needs `task up`)
+    deps: [build-example]
+    cmds: [uv run python scripts/demo.py]
+
+  lint:
+    desc: Ruff lint and format check
+    cmds:
+      - uv run ruff check .
+      - uv run ruff format --check .
+
+  fmt:
+    desc: Auto-format and fix lint
+    cmds:
+      - uv run ruff format .
+      - uv run ruff check --fix .
+
+  test:
+    desc: Run the tests (they use the AWS Emulator as their S3)
+    deps: [emulator]
+    cmds: ["uv run pytest {{.CLI_ARGS}}"]

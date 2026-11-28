@@ -1,0 +1,21 @@
+<div id="state" class="card"
+     {% if d.status == "starting" %}hx-get="/dashboards/{{ d.name }}/state" hx-trigger="every 2s" hx-swap="outerHTML"{% endif %}>
+  <div class="facts">
+    <div><dt>State</dt><dd>
+      {% if d.error %}<span class="status failed">failed</span>
+      {% else %}<span class="status {{ d.status }}">{{ d.status }}</span>{% endif %}
+    </dd></div>
+    {% if d.started_at %}<div><dt>Started</dt><dd>{{ d.started_at.strftime("%Y-%m-%d %H:%M") }} UTC</dd></div>{% endif %}
+    <div><dt>Stops</dt><dd>{% if d.always_on %}never (always on){% else %}after {{ (d.idle_timeout_seconds / 60) | round(1) | string | replace(".0", "") }} min unused{% endif %}</dd></div>
+    <div class="actions">
+      <a class="button quiet" href="{{ d.url }}" target="_blank" rel="noopener">Open</a>
+      {% if d.status == "stopped" %}
+      <button hx-post="/dashboards/{{ d.name }}/start" hx-target="#state" hx-swap="outerHTML" hx-disabled-elt="this">Start</button>
+      {% else %}
+      <button class="quiet" hx-post="/dashboards/{{ d.name }}/stop" hx-target="#state" hx-swap="outerHTML" hx-disabled-elt="this">Stop</button>
+      {% endif %}
+    </div>
+  </div>
+  {% if d.error %}<div class="errors" role="alert"><strong>It stopped with an error</strong>
+    <div class="err mono">{{ d.error }}</div></div>{% endif %}
+</div>

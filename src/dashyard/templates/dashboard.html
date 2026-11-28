@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block title %}{{ d.name }} · dashyard{% endblock %}
+{% block main %}
+<div class="crumb"><a href="/">Dashboards</a> /</div>
+<div class="row">
+  <div><h1>{{ d.name }}</h1>
+  <p class="sub"><a href="{{ d.url }}" target="_blank" rel="noopener">{{ d.url }}</a> ·
+    visible to {{ d.access.groups | join(", ") }}</p></div>
+  <div class="actions">
+    <a class="button quiet" href="/register?dashboard={{ d.name }}">Edit YAML</a>
+    <form method="post" action="/dashboards/{{ d.name }}/delete"
+          onsubmit="return confirm('Remove {{ d.name }}? Its container is stopped; its data is not touched.')">
+      <button class="danger">Remove</button></form>
+  </div>
+</div>
+{% include "_state.html" %}
+<h2>dashboard.yaml</h2>
+<div class="card"><pre>{{ yaml_text }}</pre></div>
+{% endblock %}

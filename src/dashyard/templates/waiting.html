@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block title %}{{ name }}{% endblock %}
+{% block head %}{% if not failed %}<meta http-equiv="refresh" content="2">{% endif %}{% endblock %}
+{% block header %}{% endblock %}
+{% block main %}
+<div class="card box">
+  {% if failed %}
+  <span class="status failed">not running</span>
+  <p><strong>{{ name }}</strong> could not be started. Whoever looks after it can see why on
+    its page in dashyard.</p>
+  <form method="post" action="/_dashyard/start"><button>Try again</button></form>
+  {% else %}
+  <span class="status starting">starting</span>
+  <p><strong>{{ name }}</strong> runs only while someone is using it, and is starting now.
+    This page opens it as soon as it is ready.</p>
+  {% endif %}
+</div>
+{% endblock %}
