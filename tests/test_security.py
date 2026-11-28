@@ -354,6 +354,7 @@ def test_the_container_never_receives_the_session_or_an_authorization_header(on,
         ws.send_text("headers")
         handshake = ws.receive_json()
     assert handshake["cookie"] == "theme=dark; lang=en"
+    assert handshake["host"] == "sales.dash.test"  # as on its other requests
     assert "authorization" not in handshake and session not in str(handshake)
     assert handshake["x-dashyard-viewer"] != "forged"
 

@@ -98,9 +98,14 @@ async def forward_http(
 
 async def forward_websocket(browser: WebSocket, address: str, extra: dict[str, str]) -> None:
     headers = request_headers(browser.headers, skip=HOP_BY_HOP | WEBSOCKET_HANDSHAKE, extra=extra)
+    # Connect to the container's address, but name the host the browser used, so the
+    # container sees the same Host header on a WebSocket as on any other request.
+    host, _, port = address.rpartition(":")
     try:
         upstream = await websockets.connect(
-            _target("ws", address, browser),
+            _target("ws", browser.headers.get("host") or address, browser),
+            host=host,
+            port=int(port),
             subprotocols=browser.scope.get("subprotocols") or None,
             additional_headers=headers,
             max_size=None,
