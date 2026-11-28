@@ -3,12 +3,18 @@
 Which of them answers is decided by the Host header and nothing else:
 
   admin.<domain>    the admin UI, and the JSON API under /api
+  login.<domain>    sign-in: the only host that talks to the OpenID Connect provider
   <name>.<domain>   the dashboard of that name: everything is forwarded to its container,
                     except paths under /_dashyard/, which dashyard answers itself
+
+Every one of those hosts has its own session cookie, valid for that host only. A dashboard's
+host hands one out when the browser arrives with a ticket from the sign-in host, which
+issues it only after checking the person's groups against the dashboard's ``access.groups``.
 """
 
 import asyncio
 import logging
+import secrets
 import threading
 import time
 from collections import defaultdict
@@ -16,7 +22,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path as FsPath
 from typing import Annotated
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlencode
 
 import httpx
 from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Path, Request, WebSocket
@@ -25,6 +31,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
 from . import contract, proxy
+from .auth import VIEWER_HEADER, Auth, AuthError, Viewer
 from .config import Settings
 from .contract import ContractError, DashboardSpec, Instance
 from .runner import TIMEOUT_EXIT_CODE, Job, Runner, make_runner
@@ -54,6 +61,14 @@ ROUTE_CACHE_SECONDS = 15
 SPEC_CACHE_SECONDS = 5
 RESTART_BACKOFF_SECONDS = 60  # before an always_on dashboard that failed is tried again
 ALL_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
+# dashyard's cookies. Over HTTPS they carry the __Host- prefix, which browsers only accept
+# for the exact host that set them: a dashboard cannot plant one for its neighbours.
+COOKIES = {
+    "session": "dashyard",  # on an app's host: may view this app
+    "pending": "dashyard-pending",  # on an app's host: a sign-in is under way
+    "sso": "dashyard-sso",  # on the sign-in host: has signed in
+    "login": "dashyard-login",  # on the sign-in host: one trip to the provider and back
+}
 log = logging.getLogger("dashyard")
 
 
@@ -72,25 +87,66 @@ def classify(host: str, domain: str) -> tuple[str, str | None]:
     return "other", None
 
 
+def foreign(scope, headers: dict[bytes, bytes], own_origin: str) -> bool:
+    """True for a request that a page on another origin is making on someone's behalf.
+
+    Dashboards are neighbours under one domain, which browsers treat as one "site": a
+    SameSite cookie does not stop a page on one dashboard from calling another with the
+    viewer's cookie. So this is checked from the Origin and Sec-Fetch-* headers, which a
+    page cannot forge. The one thing another origin may do is send the browser here as an
+    ordinary top-level navigation (a link, a redirect).
+    """
+
+    def header(name: bytes) -> str | None:
+        return headers[name].decode("latin-1") if name in headers else None
+
+    origin, site = header(b"origin"), header(b"sec-fetch-site")
+    if scope["type"] == "websocket":
+        return origin != own_origin  # browsers always state the origin of a WebSocket
+    elsewhere = (origin is not None and origin != own_origin) or (
+        site is not None and site not in ("same-origin", "none")
+    )
+    navigation = (
+        scope["method"] == "GET"
+        and origin is None
+        and header(b"sec-fetch-mode") in (None, "navigate")
+        and header(b"sec-fetch-dest") in (None, "document")
+    )
+    return elsewhere and not navigation
+
+
 class HostRouter:
     """Decides from the Host header who answers, before any route is matched.
 
     Requests to a dashboard's host are moved under GATEWAY/<name>, so they can only ever
     reach the gateway, whatever their path. The gateway in turn only answers requests that
-    came this way.
+    came this way. Requests made from another origin are refused here, for every host.
     """
 
-    def __init__(self, app, domain: str):
-        self.app, self.domain = app, domain
+    def __init__(self, app, domain: str, scheme: str):
+        self.app, self.domain, self.scheme = app, domain, scheme
 
     async def __call__(self, scope, receive, send):
         if scope["type"] in ("http", "websocket"):
-            host = dict(scope["headers"]).get(b"host", b"").decode("latin-1")
+            headers = dict(scope["headers"])
+            host = headers.get(b"host", b"").decode("latin-1")
+            if foreign(scope, headers, f"{self.scheme}://{host}"):
+                return await self.refuse(scope, receive, send)
             kind, name = classify(host, self.domain)
             scope = {**scope, "dashyard": {"kind": kind, "name": name, "path": scope["path"]}}
             if kind == "dashboard":
                 scope["path"] = f"{GATEWAY}/{name}{scope['path']}"
         await self.app(scope, receive, send)
+
+    @staticmethod
+    async def refuse(scope, receive, send) -> None:
+        if scope["type"] == "websocket":
+            await receive()  # websocket.connect
+            return await send({"type": "websocket.close", "code": 1008})
+        body = b"refused: this request was made from another origin"
+        headers = [(b"content-type", b"text/plain"), (b"content-length", str(len(body)).encode())]
+        await send({"type": "http.response.start", "status": 403, "headers": headers})
+        await send({"type": "http.response.body", "body": body})
 
 
 def _answers(address: str) -> bool:
@@ -113,6 +169,8 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
     templates = Jinja2Templates(directory=FsPath(__file__).parent / "templates")
     if not settings.is_aws:
         storage.ensure_bucket()
+    auth = Auth(settings, settings.session_secret or storage.secret())
+    admin_groups = [g.strip() for g in settings.admin_groups.split(",") if g.strip()]
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -132,7 +190,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
     app = FastAPI(
         title="dashyard", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan
     )
-    app.add_middleware(HostRouter, domain=settings.domain)
+    app.add_middleware(HostRouter, domain=settings.domain, scheme=settings.scheme)
     app.state.storage = storage
     # For the gateway. trust_env=False: containers are on private addresses, so never send
     # their traffic through an outbound proxy from the environment.
@@ -146,24 +204,234 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
     def host_kind(connection: Request | WebSocket) -> str:
         return connection.scope["dashyard"]["kind"]
 
-    def admin_host(request: Request) -> None:
-        if host_kind(request) != "admin":
-            raise HTTPException(404, "not found")
+    def wants_page(request: Request) -> bool:
+        return request.method == "GET" and "text/html" in request.headers.get("accept", "")
 
-    admin = APIRouter(dependencies=[Depends(admin_host)])
+    def message(request: Request, status: int, title: str, detail: str, link=None):
+        """A small page (or, for anything but a browser asking for a page, JSON)."""
+        if not wants_page(request):
+            return JSONResponse({"detail": detail}, status_code=status)
+        context = {"title": title, "detail": detail, "link": link}
+        return templates.TemplateResponse(request, "message.html", context, status_code=status)
 
     @app.exception_handler(HTTPException)
     def on_http_error(request: Request, exc: HTTPException):
-        if host_kind(request) != "admin" or request.url.path.startswith("/api/"):
+        if exc.status_code == 401 and host_kind(request) == "admin" and wants_page(request):
+            return sign_in(request, "admin")
+        if request.scope["dashyard"]["path"].startswith("/api/"):
             return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
-        context = {"status": exc.status_code, "detail": exc.detail}
-        return templates.TemplateResponse(
-            request, "error.html", context, status_code=exc.status_code
-        )
+        return message(request, exc.status_code, str(exc.status_code), exc.detail)
 
     @app.get("/healthz")
     def healthz():
         return {"ok": True}
+
+    # --- sessions: one per host ---------------------------------------------------------
+    # "app" below is the name of a dashboard, or "admin" for the admin UI. Both are entered
+    # the same way; they differ only in which groups may come in.
+
+    def cookie(kind: str) -> str:
+        return ("__Host-" if settings.https else "") + COOKIES[kind]
+
+    def set_cookie(response, kind: str, value: str, max_age: int) -> None:
+        # No Domain attribute, ever: the cookie belongs to the one host that set it.
+        response.set_cookie(
+            cookie(kind), value, max_age=max_age, path="/", httponly=True, samesite="lax",
+            secure=settings.https,
+        )  # fmt: skip
+
+    def drop_cookie(response, kind: str) -> None:
+        response.delete_cookie(
+            cookie(kind), path="/", httponly=True, samesite="lax", secure=settings.https
+        )
+
+    def safe_next(next_path: str) -> str:
+        """Only ever redirect to a path on the same host."""
+        ok = next_path.startswith("/") and not next_path.startswith("//") and "\\" not in next_path
+        return next_path if ok else "/"
+
+    def access_groups(app_name: str) -> list[str] | None:
+        """The groups that may enter an app, or None if there is no such app."""
+        if app_name == "admin":
+            return admin_groups
+        if not contract.NAME_RE.fullmatch(app_name):
+            return None
+        spec = cached_spec(app_name)
+        return spec.access.groups if spec else None
+
+    def session_viewer(connection: Request | WebSocket, app_name: str) -> Viewer | None:
+        """Who holds a session for this app on this connection, if anyone."""
+        token = connection.cookies.get(cookie("session"))
+        if not token:
+            return None
+        try:
+            return auth.viewer_from_session(token, app_name)
+        except AuthError:
+            return None  # expired, tampered with, or issued for another app
+
+    def sign_in(request: Request, app_name: str):
+        """Send a browser without a session to the sign-in host, to come back with a ticket."""
+        if not wants_page(request):
+            return JSONResponse({"detail": "sign in first"}, status_code=401)
+        # The ticket will only be accepted from the browser that holds this value.
+        state = request.cookies.get(cookie("pending")) or secrets.token_urlsafe(16)
+        query = request.scope["query_string"].decode("latin-1")
+        target = request.scope["dashyard"]["path"] + (f"?{query}" if query else "")
+        params = urlencode({"app": app_name, "state": state, "next": target})
+        response = RedirectResponse(settings.url("login", f"/login?{params}"), status_code=303)
+        set_cookie(response, "pending", state, 600)
+        return response
+
+    def open_session(request: Request, app_name: str):
+        """/_dashyard/session: swap a ticket from the sign-in host for this host's cookie."""
+        next_path = safe_next(request.query_params.get("next", "/"))
+        try:
+            viewer = auth.redeem(
+                request.query_params.get("ticket", ""),
+                app_name,
+                request.cookies.get(cookie("pending")),
+            )
+        except AuthError as e:
+            if session_viewer(request, app_name):  # e.g. a second tab: already signed in
+                return RedirectResponse(next_path, status_code=303)
+            return message(request, 400, "Sign-in did not complete", str(e), ("/", "Try again"))
+        response = RedirectResponse(next_path, status_code=303)
+        set_cookie(response, "session", auth.session(viewer, app_name), auth.session_seconds)
+        drop_cookie(response, "pending")
+        return response
+
+    def close_session():
+        """/_dashyard/logout: forget this host's session, then sign out centrally too."""
+        response = RedirectResponse(settings.url("login", "/logout"), status_code=303)
+        drop_cookie(response, "session")
+        return response
+
+    # --- the sign-in host ---------------------------------------------------------------
+
+    def login_host(request: Request) -> None:
+        if host_kind(request) != "login":
+            raise HTTPException(404, "not found")
+
+    login = APIRouter(dependencies=[Depends(login_host)])
+    callback_url = settings.url("login", "/auth/callback")
+
+    def grant(request: Request, viewer: Viewer, app_name: str, state: str, next_path: str):
+        """Let a signed-in person into an app, if their groups allow it."""
+        groups = access_groups(app_name)
+        if groups is None:
+            raise HTTPException(404, f"there is no dashboard called '{app_name}'")
+        if not viewer.may_view(groups):
+            who = viewer.email or viewer.sub
+            return message(
+                request, 403, "Not for you, sorry",
+                f"You are signed in as {who}, and '{app_name}' is not shared with any group "
+                "you are in. Whoever looks after it can change that.",
+                ("/logout", "Sign out"),
+            )  # fmt: skip
+        params = urlencode(
+            {"ticket": auth.ticket(viewer, app_name, state), "next": safe_next(next_path)}
+        )
+        return RedirectResponse(
+            settings.url(app_name, f"/_dashyard/session?{params}"), status_code=303
+        )
+
+    @login.get("/login")
+    def login_page(request: Request, app: str = "", state: str = "", next: str = "/"):
+        if access_groups(app) is None or not state:
+            raise HTTPException(404, "there is nothing to sign in to at this address")
+        try:
+            return grant(
+                request, auth.viewer_from_sso(request.cookies.get(cookie("sso"))), app, state, next
+            )
+        except AuthError:
+            pass  # not signed in yet
+        if auth.kind == "dev":  # the local stub: everyone is the dev person
+            viewer = auth.dev_viewer()
+            response = grant(request, viewer, app, state, next)
+            set_cookie(response, "sso", auth.sso(viewer), auth.session_seconds)
+            return response
+        try:  # OpenID Connect: hand the browser to the provider
+            url, attempt = auth.begin_login(callback_url, app=app, state=state, next=next)
+        except AuthError as e:
+            return message(request, 502, "Sign-in is not working", str(e))
+        response = RedirectResponse(url, status_code=303)
+        set_cookie(response, "login", attempt, 600)
+        return response
+
+    @login.get("/auth/callback")
+    def login_callback(
+        request: Request, code: str = "", state: str = "", error: str = "",
+        error_description: str = "",
+    ):  # fmt: skip
+        """Where the OpenID Connect provider sends the browser back to."""
+        if auth.kind != "oidc":
+            raise HTTPException(404, "not found")
+        try:
+            if error or not code:
+                reason = error_description or error or "no code was returned"
+                raise AuthError(f"the sign-in provider reported: {reason}")
+            viewer, carry = auth.finish_login(
+                request.cookies.get(cookie("login")), state, code, callback_url
+            )
+        except AuthError as e:
+            response = message(request, 401, "Sign-in failed", str(e))
+        else:
+            response = grant(request, viewer, carry["app"], carry["state"], carry["next"])
+            set_cookie(response, "sso", auth.sso(viewer), auth.session_seconds)
+        drop_cookie(response, "login")
+        return response
+
+    @login.get("/logout")
+    def logout(request: Request):
+        response = message(
+            request, 200, "Signed out",
+            "You are signed out here. Dashboards you already opened stay open in this browser "
+            "until their own sessions end.",
+            (settings.url("admin"), "Sign in again"),
+        )  # fmt: skip
+        drop_cookie(response, "sso")
+        return response
+
+    # --- the admin host -----------------------------------------------------------------
+
+    def admin_host(request: Request) -> None:
+        if host_kind(request) != "admin":
+            raise HTTPException(404, "not found")
+
+    def admin_viewer(request: Request) -> Viewer:
+        """The administrator making this request: by API token, or by the admin session."""
+        admin_host(request)
+        header = request.headers.get("authorization", "")
+        if header.lower().startswith("bearer "):
+            try:
+                viewer = auth.viewer_from_bearer(header[7:])
+            except AuthError as e:
+                raise HTTPException(401, str(e)) from e
+        else:
+            viewer = session_viewer(request, "admin")
+            if viewer is None:
+                raise HTTPException(401, "sign in first")
+        if not viewer.may_view(admin_groups):
+            raise HTTPException(403, "you are signed in, but not as an administrator of dashyard")
+        request.state.viewer = viewer
+        return viewer
+
+    admin = APIRouter(dependencies=[Depends(admin_viewer)])
+
+    @app.get(f"{INTERNAL}session", dependencies=[Depends(admin_host)])
+    def admin_session(request: Request):
+        return open_session(request, "admin")
+
+    @app.get(f"{INTERNAL}logout", dependencies=[Depends(admin_host)])
+    def admin_logout():
+        return close_session()
+
+    @app.post("/dev/token", dependencies=[Depends(admin_host)])
+    def dev_token():
+        """Local stub: an API token for the dev person. Gone once a provider is configured."""
+        if auth.kind != "dev":
+            raise HTTPException(404, "not found")
+        return {"token": auth.dev_token()}
 
     # --- dashboards: definitions ------------------------------------------------------
 
@@ -283,6 +551,8 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
                 "AWS_REGION": settings.region,
                 "AWS_DEFAULT_REGION": settings.region,
                 "DASHYARD_NAME": spec.name,
+                # To check the X-Dashyard-Viewer header with (see docs/sign-in.md).
+                "DASHYARD_VIEWER_PUBLIC_KEY": auth.viewer_public_key,
             }
             try:
                 inst.handle = runner.start(job, inst.instance_id, env)
@@ -360,18 +630,19 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
             raise HTTPException(404, "not found")
         return route["name"]
 
-    def forwarded(connection: Request | WebSocket) -> dict[str, str]:
-        """Headers dashyard adds for the container."""
+    def forwarded(connection: Request | WebSocket, viewer: Viewer, name: str) -> dict[str, str]:
+        """Headers dashyard adds for the container, including who is looking."""
         return {
             "x-forwarded-host": connection.headers.get("host", ""),
             "x-forwarded-proto": settings.scheme,
+            VIEWER_HEADER: auth.viewer_header(viewer, name),
         }
 
     def waiting(request: Request, spec: DashboardSpec, inst: Instance | None):
         """What a visitor gets while there is no container to forward to."""
         failed = inst is not None and inst.status == "stopped"
         headers = {} if failed else {"Retry-After": "2"}
-        if request.method == "GET" and "text/html" in request.headers.get("accept", ""):
+        if wants_page(request):
             context = {"name": spec.name, "failed": failed}
             return templates.TemplateResponse(
                 request, "waiting.html", context, status_code=503, headers=headers
@@ -397,6 +668,21 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         if spec is None:
             raise HTTPException(404, f"there is no dashboard called '{name}'")
         path = request.scope["dashyard"]["path"]
+        if path == f"{INTERNAL}session":
+            return open_session(request, name)
+        if path == f"{INTERNAL}logout":
+            return close_session()
+        # Nothing below this line happens without a session for this very dashboard, held
+        # by someone who is (still) in one of its groups.
+        viewer = session_viewer(request, name)
+        if viewer is None:
+            return sign_in(request, name)
+        if not viewer.may_view(spec.access.groups):
+            return message(
+                request, 403, "Not for you, sorry",
+                f"'{name}' is no longer shared with any group you are in.",
+                (f"{INTERNAL}logout", "Sign out"),
+            )  # fmt: skip
         if path.startswith(INTERNAL):
             if path == f"{INTERNAL}start" and request.method == "POST":
                 await run_in_threadpool(start, spec)  # "try again" on the failure page
@@ -407,7 +693,9 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
             return waiting(request, spec, inst)
         touch(name)  # in use
         try:
-            return await proxy.forward_http(http, request, address, forwarded(request))
+            return await proxy.forward_http(
+                http, request, address, forwarded(request, viewer, name)
+            )
         except HTTPException:
             routes.pop(name, None)  # look it up afresh next time
             return waiting(request, spec, None)
@@ -417,16 +705,20 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         try:
             name = dashboard_name(websocket)
             spec = await run_in_threadpool(cached_spec, name)
-            address, _ = await target(spec) if spec else (None, None)
-            if address is None:
-                raise HTTPException(503, "not running")
+            viewer = session_viewer(websocket, name) if spec else None
+            if viewer is None or not viewer.may_view(spec.access.groups):
+                raise HTTPException(403, "no session for this dashboard")
         except HTTPException:
+            await websocket.close(code=1008)  # policy violation: refused before it is opened
+            return
+        address, _ = await target(spec)
+        if address is None:
             await websocket.close(code=1013)  # try again later
             return
         entry = touch(name)
         entry["sockets"] += 1  # an open socket means someone has the dashboard open
         try:
-            await proxy.forward_websocket(websocket, address, forwarded(websocket))
+            await proxy.forward_websocket(websocket, address, forwarded(websocket, viewer, name))
         finally:
             entry["sockets"] -= 1
             entry["last"] = time.time()
@@ -468,13 +760,14 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
     # --- admin UI ---------------------------------------------------------------------
 
     def page(request: Request, template: str, status_code: int = 200, **context):
+        context["viewer"] = request.state.viewer
         return templates.TemplateResponse(request, template, context, status_code=status_code)
 
     @app.get("/")
     def home(request: Request):
-        if host_kind(request) == "apex":
+        if host_kind(request) in ("apex", "login"):
             return RedirectResponse(settings.url("admin"), status_code=307)
-        admin_host(request)
+        admin_viewer(request)
         dashboards = [view(s, instance(s.name)) for s in storage.list_dashboards()]
         return page(request, "dashboards.html", dashboards=dashboards)
 
@@ -526,4 +819,5 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         return RedirectResponse("/", status_code=303)
 
     app.include_router(admin)
+    app.include_router(login)
     return app

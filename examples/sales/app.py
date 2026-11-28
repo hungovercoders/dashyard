@@ -3,6 +3,8 @@
 It is an ordinary Streamlit app. dashyard runs the image as it is, hands it the settings
 from dashboard.yaml as environment variables (DATA_URI and REGION_FILTER here) and AWS
 credentials that can read the dashboard's declared data locations and nothing else.
+
+The only part that knows about dashyard is viewer(), and it is optional.
 """
 
 import io
@@ -10,6 +12,7 @@ import os
 from urllib.parse import urlparse
 
 import boto3
+import jwt
 import pandas as pd
 import streamlit as st
 
@@ -28,8 +31,25 @@ def load() -> pd.DataFrame:
     return pd.concat(frames) if frames else pd.DataFrame()
 
 
+def viewer() -> dict | None:
+    """Optional: who is looking. dashyard says so in a signed header, and gives the
+    container the public key to check it with. Streamlit only sees the headers of the
+    connection's first request, so check once per session and remember the answer."""
+    token = st.context.headers.get("X-Dashyard-Viewer")
+    key = os.environ.get("DASHYARD_VIEWER_PUBLIC_KEY")
+    if not token or not key:
+        return None  # not running under dashyard
+    return jwt.decode(
+        token, key, algorithms=["ES256"], audience=os.environ["DASHYARD_NAME"], issuer="dashyard"
+    )
+
+
 st.set_page_config(page_title="Sales", layout="wide")
 st.title("Sales")
+if "viewer" not in st.session_state:
+    st.session_state.viewer = viewer()
+if st.session_state.viewer:
+    st.caption(f"Signed in as {st.session_state.viewer['email']}")
 df = load()
 if df.empty:
     st.info(f"No Parquet files under {os.environ['DATA_URI']} yet.")

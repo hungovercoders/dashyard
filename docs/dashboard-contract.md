@@ -68,19 +68,29 @@ The rules live in one place, `src/dashyard/contract.py`.
   every WebSocket on that host is forwarded to the container exactly as the browser sent
   it, except paths under `/_dashyard/`, which dashyard keeps for itself. There is no URL
   prefix to configure.
-- **Its `env`**, plus `AWS_REGION`, `AWS_DEFAULT_REGION` and `DASHYARD_NAME`.
+- **Its `env`**, plus `AWS_REGION`, `AWS_DEFAULT_REGION`, `DASHYARD_NAME` and
+  `DASHYARD_VIEWER_PUBLIC_KEY`.
 - **Read-only AWS credentials limited to its `data` locations**, supplied the way the AWS
   SDKs already look for them, so `boto3.client("s3")` and its equivalents just work.
   Locally the credentials are for the AWS Emulator, which also needs `AWS_ENDPOINT_URL`
   and `AWS_CA_BUNDLE`; dashyard sets both. (The emulator has no IAM, so the limit to
   `data` is only enforced in AWS.)
 - **The original `Host` header**, and `X-Forwarded-Host` / `X-Forwarded-Proto`.
+- **Who is looking**, in an `X-Dashyard-Viewer` header on every request: a short-lived
+  signed token (JWT, ES256) with the viewer's `sub`, `email` and `groups`. The key to
+  check it with is in `DASHYARD_VIEWER_PUBLIC_KEY`. Using it is optional; see
+  [sign-in](sign-in.md#telling-the-container-who-is-looking).
 - **A writable, throwaway filesystem.** Nothing written in the container survives a stop.
 
 ## What the container never gets
 
-- The viewer's dashyard session cookie, or any `Authorization` header.
+- The viewer's dashyard session, or any `Authorization` header. Cookies whose names start
+  with `dashyard` (or `__Host-dashyard`) are dashyard's and are removed.
 - Any header starting with `X-Dashyard-` that the browser sent.
+- Requests made by a page on another origin, such as another dashboard. dashyard refuses
+  them (by `Origin` and `Sec-Fetch-Site`) before they reach the container. Following a
+  link to the dashboard is fine; framing it in another site's page is not.
+- A WebSocket without an `Origin` header. Browsers always send one.
 - Access to S3 locations it did not declare, or to dashyard's own bucket.
 - Inbound connections from anything but dashyard.
 

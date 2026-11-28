@@ -2,11 +2,9 @@
 
 import time
 
-from conftest import dashboard_yaml, register, websocket
+from conftest import HTML, dashboard_yaml, register, websocket
 
 from dashyard.runner import TIMEOUT_EXIT_CODE, RunState
-
-HTML = {"Accept": "text/html"}
 
 
 def test_register_then_opening_the_address_starts_and_serves_it(admin, on, runner, example_yaml):
@@ -204,7 +202,8 @@ def test_deleting_stops_and_forgets(admin, on, runner):
     assert admin.delete("/api/dashboards/sales").status_code == 404
 
 
-def test_admin_ui_pages(admin, on, example_yaml):
+def test_admin_ui_pages(on, example_yaml):
+    admin = on("admin", groups=["admins"])
     assert "No dashboards yet" in admin.get("/").text
     assert "my-dashboard" in admin.get("/register").text
 
@@ -229,6 +228,7 @@ def test_admin_ui_pages(admin, on, example_yaml):
 def test_the_admin_ui_and_api_exist_only_on_the_admin_host(admin, on, app):
     register(admin, dashboard_yaml())
     assert on("").get("/").headers["location"] == "http://admin.dash.test/"
+    assert on("login").get("/").headers["location"] == "http://admin.dash.test/"
     for host in ("", "login", "www", "not-a-dashboard"):
         assert on(host).get("/api/dashboards").status_code == 404
         assert on(host).get("/register").status_code == 404
