@@ -98,35 +98,39 @@ class DockerRunner:
             "--entrypoint", "python3", self.settings.emulator_image,
             "/opt/dashyard/forward.py", self.settings.emulator_host, self.EMULATOR_PORT,
         )  # fmt: skip
-        cmd = [
-            "run", "--detach", "--name", name, *labels,
-            "--network", f"container:{name}-net",
-            "--cpus", str(job.cpu / 1024),
-            "--memory", f"{job.memory}m",
-            "--label", f"{TIMEOUT_LABEL}={job.timeout_seconds or 0}",
-        ]  # fmt: skip
-        # Let the container's AWS SDK trust the emulator's certificate. The emulator writes
-        # it owner-only and rewrites it at each start, so mount a fresh world-readable copy
-        # (it is a public certificate).
-        source = Path(self.settings.s3_ca_bundle).resolve()
-        copy = source.parent / "ca-for-containers.pem"
-        copy.write_bytes(source.read_bytes())
-        copy.chmod(0o644)
-        cmd += ["--volume", f"{copy}:{self.CA_PATH}:ro"]
-        # The emulator has no IAM: it accepts any credentials and cannot limit them to the
-        # dashboard's data locations. That limit is only real in AWS.
-        env = {
-            **env,
-            "AWS_CA_BUNDLE": self.CA_PATH,
-            "AWS_ENDPOINT_URL": f"https://127.0.0.1:{self.EMULATOR_PORT}",
-            "AWS_ACCESS_KEY_ID": self.settings.s3_access_key,
-            "AWS_SECRET_ACCESS_KEY": self.settings.s3_secret_key,
-        }
-        for key in env:
-            cmd += ["--env", key]  # values come from the subprocess env, not the command line
-        try:
-            _docker(*cmd, job.image, env=env)
-        except RuntimeError:
+        try:  # from here on the companion exists: whatever goes wrong, take it down again
+            cmd = [
+                "run", "--detach", "--name", name, *labels,
+                "--network", f"container:{name}-net",
+                "--cpus", str(job.cpu / 1024),
+                "--memory", f"{job.memory}m",
+                "--label", f"{TIMEOUT_LABEL}={job.timeout_seconds or 0}",
+            ]  # fmt: skip
+            # Let the container's AWS SDK trust the emulator's certificate. The emulator
+            # writes it owner-only and rewrites it at each start, so mount a fresh
+            # world-readable copy (it is a public certificate).
+            source = Path(self.settings.s3_ca_bundle).resolve()
+            copy = source.parent / "ca-for-containers.pem"
+            copy.write_bytes(source.read_bytes())
+            copy.chmod(0o644)
+            cmd += ["--volume", f"{copy}:{self.CA_PATH}:ro"]
+            # The emulator has no IAM: it accepts any credentials and cannot limit them to
+            # the dashboard's data locations. That limit is only real in AWS.
+            env = {
+                **env,
+                "AWS_CA_BUNDLE": self.CA_PATH,
+                "AWS_ENDPOINT_URL": f"https://127.0.0.1:{self.EMULATOR_PORT}",
+                "AWS_ACCESS_KEY_ID": self.settings.s3_access_key,
+                "AWS_SECRET_ACCESS_KEY": self.settings.s3_secret_key,
+            }
+            # As arguments, never through this process's own environment: a dashboard's
+            # env must not be able to change how the docker command itself behaves (PATH,
+            # DOCKER_HOST, ...). Nothing here is secret: v0 has no secrets, and the
+            # emulator's keys are placeholders.
+            for key, value in env.items():
+                cmd += ["--env", f"{key}={value}"]
+            _docker(*cmd, job.image)
+        except Exception:
             self.stop(name)
             raise
         if job.timeout_seconds:
@@ -183,11 +187,9 @@ class DockerRunner:
         subprocess.run(["docker", "rm", "--force", handle, f"{handle}-net"], capture_output=True)
 
 
-def _docker(*args: str, env: dict[str, str] | None = None) -> str:
+def _docker(*args: str) -> str:
     base = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "DOCKER_HOST")}
-    proc = subprocess.run(
-        ["docker", *args], env={**base, **(env or {})}, capture_output=True, text=True
-    )
+    proc = subprocess.run(["docker", *args], env=base, capture_output=True, text=True)
     if proc.returncode != 0:
         raise RuntimeError(f"docker {args[0]} failed: {proc.stderr.strip()}")
     return proc.stdout

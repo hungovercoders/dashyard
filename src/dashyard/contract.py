@@ -162,6 +162,9 @@ class Instance(BaseModel):
     handle: str | None = None  # runner's reference: container name or task ARN
     address: str | None = None  # host:port dashyard proxies to, once known
     error: str | None = None  # why it stopped, if it did not stop on purpose
+    # When a dashyard process last saw it in use (seconds since the epoch). Shared here so
+    # that a second process, which sees none of the traffic, does not take it for idle.
+    last_used: float | None = None
     held: bool = False  # stopped by an admin: an always_on dashboard is not restarted
 
 
@@ -198,10 +201,21 @@ class Deployer(_Strict):
 
     repository: str = Field(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
     ref: str | None = Field(default=None, pattern=r"^refs/\S+$")
+    # The repository's permanent GitHub id. A name can be taken over by someone else; this
+    # cannot. Left out, dashyard pins the id of the first repository to deploy by this name.
+    repository_id: str | None = Field(default=None, pattern=r"^[0-9]+$")
+
+    @field_validator("repository_id", mode="before")
+    @classmethod
+    def _id_as_text(cls, v):
+        return str(v) if type(v) is int else v
 
     def matches(self, claims: dict) -> bool:
         same_repo = self.repository.lower() == str(claims.get("repository", "")).lower()
-        return same_repo and (self.ref is None or self.ref == claims.get("ref"))
+        same_id = self.repository_id is None or self.repository_id == str(
+            claims.get("repository_id", "")
+        )
+        return same_repo and same_id and (self.ref is None or self.ref == claims.get("ref"))
 
 
 def parse_deployers(text: str) -> dict[str, list[Deployer]]:

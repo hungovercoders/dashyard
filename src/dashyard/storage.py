@@ -4,6 +4,7 @@ There is no database. This is the only module that touches dashyard's bucket, an
 touches a dashboard's data.
 """
 
+import json
 import secrets
 
 import boto3
@@ -81,9 +82,11 @@ class Storage:
         specs = (self.get_dashboard(n) for n in sorted(names))
         return [s for s in specs if s is not None]
 
-    def delete_dashboard(self, name: str) -> None:
-        for key in (contract.dashboard_key(name), contract.instance_key(name)):
-            self.s3.delete_object(Bucket=self.bucket, Key=key)
+    def delete_definition(self, name: str) -> None:
+        self.s3.delete_object(Bucket=self.bucket, Key=contract.dashboard_key(name))
+
+    def delete_instance(self, name: str) -> None:
+        self.s3.delete_object(Bucket=self.bucket, Key=contract.instance_key(name))
 
     # which GitHub repository may deploy which dashboard (YAML, as saved)
 
@@ -92,6 +95,13 @@ class Storage:
 
     def put_deployers(self, yaml_text: str) -> None:
         self._put("system/deployers.yaml", yaml_text, "application/yaml")
+
+    def get_deployer_pins(self) -> dict[str, str]:
+        """ "<dashboard>/<owner/repo>" -> the GitHub repository id that first deployed it."""
+        return json.loads(self._get("system/deployer-pins.json") or "{}")
+
+    def put_deployer_pins(self, pins: dict[str, str]) -> None:
+        self._put("system/deployer-pins.json", json.dumps(pins), "application/json")
 
     # instances
 

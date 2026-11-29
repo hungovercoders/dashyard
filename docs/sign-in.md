@@ -147,7 +147,7 @@ The JSON API on `admin.<domain>` takes `Authorization: Bearer <token>`:
 - an ID token from your provider, for someone in the admin groups;
 - locally, a dev token from `POST /dev/token`;
 - from GitHub Actions, the workflow's own GitHub token, which can deploy the dashboards
-  its repository is listed for and do nothing else. See
+  its repository (by name and by GitHub's permanent id) is listed for and do nothing else. See
   [deploying from GitHub Actions](deploy-aws.md#deploying-dashboards-from-github-actions).
 
 A token is never a way in to a dashboard itself.

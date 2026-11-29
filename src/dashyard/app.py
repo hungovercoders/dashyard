@@ -22,7 +22,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path as FsPath
 from typing import Annotated
-from urllib.parse import parse_qs, urlencode
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
 from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Path, Request, WebSocket
@@ -59,6 +59,7 @@ INTERNAL = "/_dashyard/"  # paths on a dashboard's host that dashyard answers it
 SWEEP_SECONDS = 15  # how often idle dashboards are looked for
 ROUTE_CACHE_SECONDS = 15
 SPEC_CACHE_SECONDS = 5
+SPEC_CACHE_SIZE = 1024
 RESTART_BACKOFF_SECONDS = 60  # before an always_on dashboard that failed is tried again
 ALL_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
 # dashyard's cookies. Over HTTPS they carry the __Host- prefix, which browsers only accept
@@ -156,7 +157,11 @@ def _answers(address: str) -> bool:
     when nothing inside the container is listening on it yet.
     """
     try:
-        httpx.get(f"http://{address}/", timeout=1.5, trust_env=False)
+        httpx.get(f"http://{address}/", timeout=2, trust_env=False)
+        return True
+    except httpx.ReadTimeout:
+        # Something took the connection and is thinking: a page that is slow to build is
+        # still an answer. (A published port with nothing behind it fails at once instead.)
         return True
     except httpx.HTTPError:
         return False
@@ -197,7 +202,9 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
     http = httpx.AsyncClient(
         follow_redirects=False,
         trust_env=False,
-        timeout=httpx.Timeout(60, connect=5),
+        # A dashboard may take minutes over one request (an export, a stream that goes
+        # quiet). Wait as long as the load balancer in front of dashyard would.
+        timeout=httpx.Timeout(600, connect=5),
         limits=httpx.Limits(max_keepalive_connections=0),  # no pooled state between requests
     )
 
@@ -315,6 +322,11 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
     login = APIRouter(dependencies=[Depends(login_host)])
     callback_url = settings.url("login", "/auth/callback")
 
+    def attempt_cookie(provider_state: str) -> str:
+        """The cookie holding one trip to the provider and back, by that trip's state."""
+        tag = "".join(c for c in provider_state[:16] if c.isalnum() or c in "-_")
+        return f"{cookie('login')}-{tag}"
+
     def grant(request: Request, viewer: Viewer, app_name: str, state: str, next_path: str):
         """Let a signed-in person into an app, if their groups allow it."""
         groups = access_groups(app_name)
@@ -355,7 +367,13 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         except AuthError as e:
             return message(request, 502, "Sign-in is not working", str(e))
         response = RedirectResponse(url, status_code=303)
-        set_cookie(response, "login", attempt, 600)
+        # One cookie per attempt, named after its state: two tabs signing in at once each
+        # keep their own, instead of the second overwriting the first.
+        provider_state = parse_qs(urlsplit(url).query)["state"][0]
+        response.set_cookie(
+            attempt_cookie(provider_state), attempt, max_age=600, path="/", httponly=True,
+            samesite="lax", secure=settings.https,
+        )  # fmt: skip
         return response
 
     @login.get("/auth/callback")
@@ -371,14 +389,18 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
                 reason = error_description or error or "no code was returned"
                 raise AuthError(f"the sign-in provider reported: {reason}")
             viewer, carry = auth.finish_login(
-                request.cookies.get(cookie("login")), state, code, callback_url
+                request.cookies.get(attempt_cookie(state)), state, code, callback_url
             )
         except AuthError as e:
             response = message(request, 401, "Sign-in failed", str(e))
         else:
             response = grant(request, viewer, carry["app"], carry["state"], carry["next"])
             set_cookie(response, "sso", auth.sso(viewer), auth.session_seconds)
-        drop_cookie(response, "login")
+        if state:
+            response.delete_cookie(
+                attempt_cookie(state), path="/", httponly=True, samesite="lax",
+                secure=settings.https,
+            )  # fmt: skip
         return response
 
     @login.get("/logout")
@@ -438,12 +460,23 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
     specs: dict[str, tuple[float, DashboardSpec | None]] = {}  # briefly cached, for the gateway
 
     def cached_spec(name: str) -> DashboardSpec | None:
+        now = time.time()
         cached = specs.get(name)
-        if cached and cached[0] > time.time():
+        if cached and cached[0] > now:
             return cached[1]
         spec = storage.get_dashboard(name)
-        specs[name] = (time.time() + SPEC_CACHE_SECONDS, spec)
+        # Names come from the Host header of anyone at all, so the cache must stay small
+        # whatever is thrown at it: forget what has expired, and if that is not enough,
+        # everything.
+        if len(specs) >= SPEC_CACHE_SIZE:
+            for stale in [k for k, v in specs.items() if v[0] <= now]:
+                del specs[stale]
+            if len(specs) >= SPEC_CACHE_SIZE:
+                specs.clear()
+        specs[name] = (now + SPEC_CACHE_SECONDS, spec)
         return spec
+
+    app.state.specs = specs
 
     def get_spec(name: str) -> DashboardSpec:
         spec = storage.get_dashboard(name)
@@ -462,10 +495,15 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         return spec
 
     def delete(name: str) -> None:
-        stop(name)
-        storage.delete_dashboard(name)
-        specs.pop(name, None)
-        runner.forget(name)
+        # The definition goes first, and all of it under the dashboard's lock: a visitor's
+        # request that arrives meanwhile finds no dashboard, rather than starting a
+        # container nothing would ever stop (see start()).
+        with locks[name]:
+            storage.delete_definition(name)
+            specs.pop(name, None)
+            stop(name)
+            storage.delete_instance(name)
+            runner.forget(name)
 
     def job_for(spec: DashboardSpec) -> Job:
         return Job(
@@ -543,6 +581,9 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
             current = refresh(storage.get_instance(spec.name))
             if current is not None and current.status != "stopped":
                 return current
+            if storage.get_dashboard_text(spec.name) is None:
+                # Removed while this request was on its way here with the old definition.
+                raise HTTPException(404, f"there is no dashboard called '{spec.name}'")
             inst = Instance(
                 name=spec.name,
                 status="starting",
@@ -592,9 +633,19 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         idle = []
         for spec in storage.list_dashboards():
             with locks[spec.name]:
+                if storage.get_dashboard_text(spec.name) is None:
+                    continue  # removed since it was listed
                 inst = refresh(storage.get_instance(spec.name))
                 live = inst is not None and inst.status != "stopped"
                 used = usage.get(spec.name)
+                if live and used:
+                    # Note in the shared record that it is in use here. While dashyard is
+                    # being replaced, two processes run side by side and only one of them
+                    # sees the traffic; the other must not conclude the dashboard is idle.
+                    seen = time.time() if used["sockets"] else used["last"]
+                    if seen > (inst.last_used or 0) + 1:
+                        inst.last_used = seen
+                        storage.put_instance(inst)
                 if spec.always_on:
                     retry = inst is None or not (
                         inst.held
@@ -607,7 +658,8 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
                     if not live and retry:
                         start(spec)
                 elif live and used and not used["sockets"]:
-                    if now - used["last"] > spec.idle_timeout_seconds:
+                    last = max(used["last"], inst.last_used or 0)
+                    if now - last > spec.idle_timeout_seconds:
                         stopped(inst)
                         idle.append(spec.name)
         return idle
@@ -700,7 +752,9 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
             return await proxy.forward_http(
                 http, request, address, forwarded(request, viewer, name)
             )
-        except HTTPException:
+        except HTTPException as e:
+            if e.status_code == 504:
+                raise  # it is up, just slow: say so, rather than "starting"
             routes.pop(name, None)  # look it up afresh next time
             return waiting(request, spec, None)
 
@@ -715,7 +769,10 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         except HTTPException:
             await websocket.close(code=1008)  # policy violation: refused before it is opened
             return
-        address, _ = await target(spec)
+        try:
+            address, _ = await target(spec)
+        except HTTPException:
+            address = None  # the dashboard was removed a moment ago
         if address is None:
             await websocket.close(code=1013)  # try again later
             return
@@ -755,18 +812,63 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
             text = body.decode()
             spec = contract.parse_dashboard(text, state_bucket=settings.bucket)
             if workflow is not None:
-                allowed = contract.parse_deployers(storage.get_deployers_text()).get(spec.name, [])
-                if not any(d.matches(workflow) for d in allowed):
-                    raise HTTPException(
-                        403,
-                        f"the repository {workflow.get('repository')} (at {workflow.get('ref')}) "
-                        f"is not allowed to deploy '{spec.name}'. An administrator can allow "
-                        "it under Deployers in dashyard.",
-                    )
+                may_deploy(workflow, spec.name)
             spec = register(text)
         except (ContractError, UnicodeDecodeError) as e:
             return invalid("dashboard.yaml", e)
         return view(spec, instance(spec.name))
+
+    def may_deploy(workflow: dict, name: str) -> None:
+        """Refuse (403) unless the allowlist lets this workflow's repository deploy ``name``.
+
+        The allowlist names repositories, and a name can change hands: a repository is
+        renamed or deleted and someone else takes the name. GitHub's token also carries the
+        repository's permanent id, so the first deploy from a listed repository pins that
+        id (unless the entry states one), and from then on the name alone is not enough.
+        """
+        repository = str(workflow.get("repository", ""))
+        repository_id = str(workflow.get("repository_id", ""))
+        allowed = contract.parse_deployers(storage.get_deployers_text()).get(name, [])
+        entry = next((d for d in allowed if d.matches(workflow)), None)
+        if entry is None:
+            raise HTTPException(
+                403,
+                f"the repository {repository} (at {workflow.get('ref')}) is not allowed to "
+                f"deploy '{name}'. An administrator can allow it under Deployers in dashyard.",
+            )
+        if entry.repository_id is not None:
+            return  # matches() has already compared it
+        with pins_lock:
+            pins = storage.get_deployer_pins()
+            key = f"{name}/{entry.repository.lower()}"
+            pinned = pins.get(key)
+            if pinned is None and repository_id:
+                pins[key] = repository_id
+                storage.put_deployer_pins(pins)
+            elif pinned != repository_id or not repository_id:
+                raise HTTPException(
+                    403,
+                    f"a repository called {repository} deployed '{name}' before, but this is "
+                    "not the same repository (its GitHub id differs). If that is intended, "
+                    "an administrator can remove it under Deployers, save, and add it again.",
+                )
+
+    pins_lock = threading.Lock()
+
+    def save_deployers(text: str) -> dict:
+        """Validate and save the allowlist. Pinned ids of entries no longer listed are
+        forgotten, which is also how an administrator resets one."""
+        parsed = contract.parse_deployers(text)
+        listed = {
+            f"{name}/{d.repository.lower()}" for name, entries in parsed.items() for d in entries
+        }
+        with pins_lock:
+            pins = storage.get_deployer_pins()
+            kept = {k: v for k, v in pins.items() if k in listed}
+            storage.put_deployers(text)
+            if kept != pins:
+                storage.put_deployer_pins(kept)
+        return parsed
 
     @admin.get("/api/deployers")
     def api_deployers():
@@ -775,12 +877,9 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
     @admin.put("/api/deployers")
     def api_put_deployers(body: Annotated[bytes, Body(media_type="application/yaml")]):
         try:
-            text = body.decode()
-            parsed = contract.parse_deployers(text)
+            return save_deployers(body.decode())
         except (ContractError, UnicodeDecodeError) as e:
             return invalid("allowlist", e)
-        storage.put_deployers(text)
-        return parsed
 
     @admin.get("/api/dashboards")
     def api_dashboards():
@@ -807,6 +906,12 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
 
     # --- admin UI ---------------------------------------------------------------------
 
+    def form_field(body: bytes, name: str) -> str:
+        """A field of a posted form. Bytes that are not text are shown as such, and then
+        fail validation like any other mistake, rather than failing the request."""
+        form = parse_qs(body.decode(errors="replace"), errors="replace")
+        return form.get(name, [""])[0].replace("\r\n", "\n")
+
     def page(request: Request, template: str, status_code: int = 200, **context):
         context["viewer"] = request.state.viewer
         return templates.TemplateResponse(request, template, context, status_code=status_code)
@@ -831,7 +936,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
 
     @admin.post("/register", response_class=HTMLResponse)
     def ui_register(request: Request, body: Annotated[bytes, Body()]):
-        text = parse_qs(body.decode()).get("yaml", [""])[0].replace("\r\n", "\n")
+        text = form_field(body, "yaml")
         try:
             spec = register(text)
         except ContractError as e:
@@ -844,12 +949,11 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
 
     @admin.post("/deployers", response_class=HTMLResponse)
     def ui_save_deployers(request: Request, body: Annotated[bytes, Body()]):
-        text = parse_qs(body.decode()).get("yaml", [""])[0].replace("\r\n", "\n")
+        text = form_field(body, "yaml")
         try:
-            contract.parse_deployers(text)
+            save_deployers(text)
         except ContractError as e:
             return page(request, "deployers.html", 422, yaml_text=text, errors=e.errors)
-        storage.put_deployers(text)
         return page(request, "deployers.html", yaml_text=text, saved=True)
 
     def detail(request: Request, name: str, inst: Instance | None, template: str):

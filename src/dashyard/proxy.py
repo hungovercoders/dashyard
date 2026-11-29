@@ -78,6 +78,11 @@ async def forward_http(
     )
     try:
         upstream = await client.send(upstream_request, stream=True)
+    except httpx.TimeoutException as e:
+        if isinstance(e, httpx.ConnectTimeout):
+            raise HTTPException(502, "the dashboard could not be reached") from e
+        # Connected, and then too slow: the container is up, so this is not "starting".
+        raise HTTPException(504, "the dashboard took too long to answer") from e
     except httpx.TransportError as e:
         raise HTTPException(502, f"the dashboard did not answer ({type(e).__name__})") from e
     host = request.url.hostname or ""

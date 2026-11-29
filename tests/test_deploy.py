@@ -33,8 +33,10 @@ def allow(admin):
 
 
 def workflow(on, github, repository="my-org/sales-dashboard", ref="refs/heads/main", **claims):
-    """The API as a GitHub Actions workflow of that repository calls it."""
+    """The API as a GitHub Actions workflow of that repository calls it. As on GitHub, the
+    token also carries the repository's permanent id (here: one per name)."""
     client = on("admin", signed_in=False)
+    claims.setdefault("repository_id", str(sum(repository.encode())))
     token = github.id_token(aud=AUDIENCE, repository=repository, ref=ref, **claims)
     client.headers["Authorization"] = f"Bearer {token}"
     return client
@@ -87,7 +89,7 @@ def test_deploying_is_all_a_workflow_can_do(on, github, allow, admin):
 
 def test_only_a_token_github_issued_for_this_dashyard_counts(on, github, provider, allow, admin):
     client = on("admin", signed_in=False)
-    who = {"repository": "my-org/sales-dashboard", "ref": "refs/heads/main"}
+    who = {"repository": "my-org/sales-dashboard", "ref": "refs/heads/main", "repository_id": "7"}
 
     def deploy(token: str) -> int:
         headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/yaml"}
@@ -121,8 +123,54 @@ def test_the_allowlist_is_validated_and_kept_by_administrators(admin, on):
     assert "my-org/sales-dashboard" in ui.get("/deployers").text  # the placeholder
     saved = ui.post("/deployers", data={"yaml": ALLOWLIST})
     assert "Saved." in saved.text
-    assert admin.get("/api/deployers").json()["ops"] == [{"repository": "my-org/ops", "ref": None}]
+    assert admin.get("/api/deployers").json()["ops"] == [
+        {"repository": "my-org/ops", "ref": None, "repository_id": None}
+    ]
     assert ui.post("/deployers", data={"yaml": "sales: 7"}).status_code == 422
+
+
+def test_a_repository_name_that_changes_hands_cannot_deploy(on, github, allow, admin):
+    """The allowlist goes by name; GitHub's token also carries the repository's permanent
+    id. The first deploy pins it, so a different repository that later takes the name
+    (the original was renamed or deleted) is refused."""
+    original = workflow(on, github, repository_id="1001")
+    assert register(original, dashboard_yaml("sales", image="repo:original")).status_code == 201
+    assert register(original, dashboard_yaml("sales", image="repo:original-2")).status_code == 201
+
+    impostor = workflow(on, github, repository_id="2002")  # same name, another repository
+    refused = register(impostor, dashboard_yaml("sales", image="repo:hijacked"))
+    assert refused.status_code == 403 and "not the same repository" in refused.json()["detail"]
+    assert admin.get("/api/dashboards/sales").json()["image"] == "repo:original-2"
+    # A token with no id at all proves nothing either.
+    token = github.id_token(
+        aud=AUDIENCE, repository="my-org/sales-dashboard", ref="refs/heads/main"
+    )
+    nameless = on("admin", signed_in=False)
+    nameless.headers["Authorization"] = f"Bearer {token}"
+    assert register(nameless, dashboard_yaml("sales", image="repo:hijacked")).status_code == 403
+
+    # Saving the list again does not forget the pin; taking the entry out does, which is
+    # how an administrator says "yes, the new repository is the right one".
+    admin.put("/api/deployers", content=ALLOWLIST)
+    assert register(impostor, dashboard_yaml("sales", image="repo:hijacked")).status_code == 403
+    admin.put("/api/deployers", content="ops:\n  - repository: my-org/ops\n")
+    admin.put("/api/deployers", content=ALLOWLIST)
+    assert register(impostor, dashboard_yaml("sales", image="repo:moved")).status_code == 201
+    assert register(original, dashboard_yaml("sales", image="repo:original-3")).status_code == 403
+
+
+def test_the_allowlist_can_state_the_repository_id(on, github, admin):
+    listed = "sales:\n  - repository: my-org/sales-dashboard\n    repository_id: 1001\n"
+    assert admin.put("/api/deployers", content=listed).status_code == 200
+    assert (
+        register(workflow(on, github, repository_id="2002"), dashboard_yaml("sales")).status_code
+        == 403
+    )
+    assert (
+        register(workflow(on, github, repository_id="1001"), dashboard_yaml("sales")).status_code
+        == 201
+    )
+    assert admin.put("/api/deployers", content=listed.replace("1001", "abc")).status_code == 422
 
 
 # --- the CLI, against dashyard really listening on a port ------------------------------
@@ -168,7 +216,11 @@ def test_cli_deploys_from_a_workflow_with_githubs_token(
     assert admin.put("/api/deployers", content=ALLOWLIST).status_code == 200
     file = tmp_path / "dashboard.yaml"
     file.write_text(dashboard_yaml("sales"))
-    github.workflow = {"repository": "my-org/sales-dashboard", "ref": "refs/heads/main"}
+    github.workflow = {
+        "repository": "my-org/sales-dashboard",
+        "ref": "refs/heads/main",
+        "repository_id": "7",
+    }
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     monkeypatch.setenv(
         "ACTIONS_ID_TOKEN_REQUEST_URL", f"{github.issuer}/actions-token?api-version=2"
@@ -182,7 +234,7 @@ def test_cli_deploys_from_a_workflow_with_githubs_token(
     )
     assert admin.get("/api/dashboards/sales").json()["image"] == "repo:sales-abc123"
 
-    github.workflow = {"repository": "someone/else", "ref": "refs/heads/main"}
+    github.workflow = {"repository": "someone/else", "ref": "refs/heads/main", "repository_id": "8"}
     with pytest.raises(SystemExit) as stopped:
         cli.main(["deploy", str(file), "--url", served, "--image", "repo:hijacked"])
     assert stopped.value.code == 1

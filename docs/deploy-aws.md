@@ -155,8 +155,19 @@ The action builds the image from the repository, pushes it tagged with the commi
 runs `dashyard deploy dashboard.yaml --image <that image>`. Saving a changed definition
 stops the running container, so the next visit gets the new image.
 
-The allowlist goes by repository name. If a repository is deleted and its name taken by
-someone else, remove it from the list.
+**Names can change hands, ids cannot.** The allowlist names repositories, but a name
+can be taken over: a repository is renamed or deleted and someone else creates one with
+the old name. GitHub's token also carries the repository's permanent id, so dashyard pins
+the id of the first repository to deploy under each entry and refuses a different
+repository that turns up with the same name. To accept a new repository under an old
+name on purpose, remove the entry, save, and add it again. You can also state the id up
+front, in which case nothing is left to the first deploy:
+
+```yaml
+sales:
+  - repository: my-org/sales-dashboard
+    repository_id: 123456789     # gh api repos/my-org/sales-dashboard --jq .id
+```
 
 From a laptop, the same command works with an ID token:
 

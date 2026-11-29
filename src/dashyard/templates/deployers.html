@@ -4,7 +4,10 @@
 <h1>Deployers</h1>
 <p class="sub">Which GitHub repository may deploy which dashboard from its workflows. A workflow
   proves which repository it is with GitHub's own token, so there is no secret to store on
-  either side. Leave out <code>ref</code> to allow any branch or tag.</p>
+  either side. Leave out <code>ref</code> to allow any branch or tag. The first deploy pins
+  the repository's permanent GitHub id, so someone who later takes over the name is
+  refused; to accept a new repository under an old name, remove the entry, save, and add
+  it again.</p>
 {% if errors %}
 <div class="card errors" role="alert">
   <strong>Not saved. Fix {{ "this" if errors | length == 1 else "these" }} and try again:</strong>

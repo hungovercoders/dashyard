@@ -97,7 +97,9 @@ The rules live in one place, `src/dashyard/contract.py`.
 ## What dashyard expects of the container
 
 - It answers HTTP on `port` within five minutes of starting. dashyard decides "ready" by
-  making an HTTP request to `/`; any response counts, whatever its status.
+  making an HTTP request to `/`; any response counts, whatever its status, and so does a
+  page that is slow to build.
+- A single request may take up to ten minutes. After that the viewer gets a 504.
 - It serves at `/`.
 - It copes with being stopped at any moment and started again later. With
   `always_on: false` that happens whenever nobody has used it for `idle_timeout_seconds`.
