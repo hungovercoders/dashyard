@@ -1,0 +1,247 @@
+"""The local loop: register a dashboard, open its address, and it is started and proxied."""
+
+import time
+
+from conftest import HTML, dashboard_yaml, register, websocket
+
+from dashyard.runner import TIMEOUT_EXIT_CODE, RunState
+
+
+def test_register_then_opening_the_address_starts_and_serves_it(admin, on, runner, example_yaml):
+    created = register(admin, example_yaml)
+    assert created.status_code == 201
+    assert created.json()["status"] == "stopped"
+    assert created.json()["url"] == "http://sales.dash.test/"
+    assert not runner.started
+
+    sales = on("sales")
+    first = sales.get("/", headers=HTML)  # nobody had it open: this starts it
+    assert first.status_code == 503 and first.headers["retry-after"] == "2"
+    assert 'http-equiv="refresh"' in first.text and "starting" in first.text
+    job, env = runner.started[0]["job"], runner.started[0]["env"]
+    assert (job.name, job.image, job.port) == ("sales", "dashyard-example-sales:latest", 8501)
+    assert (job.cpu, job.memory, job.data) == (256, 512, ("s3://dashyard-demo/sales/",))
+    assert env["REGION_FILTER"] == "EMEA" and env["DATA_URI"] == "s3://dashyard-demo/sales/"
+
+    answer = sales.get("/some/page?x=1&y=two%20words").json()  # the page reloads itself
+    assert answer["app"] == "sales"
+    assert answer["path"] == "/some/page?x=1&y=two%20words"  # served at /, path untouched
+    assert answer["headers"]["host"] == "sales.dash.test"
+    assert answer["headers"]["x-forwarded-host"] == "sales.dash.test"
+    assert answer["headers"]["x-forwarded-proto"] == "http"
+    assert len(runner.started) == 1
+    assert admin.get("/api/dashboards/sales").json()["status"] == "running"
+
+
+def test_a_request_that_is_not_a_page_gets_a_plain_503_while_starting(admin, on, runner):
+    register(admin, dashboard_yaml())
+    runner.app_ready = False
+    response = on("sales").post("/api/query", json={})
+    assert response.status_code == 503 and response.json() == {
+        "detail": "the dashboard is starting"
+    }
+    assert on("sales").get("/").status_code == 503
+    assert len(runner.started) == 1  # waiting does not start a second container
+    runner.app_ready = True
+    assert on("sales").get("/").status_code == 200
+
+
+def test_post_bodies_and_methods_are_forwarded(admin, on, runner):
+    register(admin, dashboard_yaml())
+    sales = on("sales")
+    sales.get("/")
+    answer = sales.put("/thing", content=b"payload").json()
+    assert (answer["method"], answer["path"], answer["body"]) == ("PUT", "/thing", "payload")
+    assert sales.delete("/thing/1").json()["method"] == "DELETE"
+    assert runner.app_for("sales").requests[-2]["headers"]["content-length"] == "7"
+
+
+def test_websockets_are_proxied(admin, on):
+    register(admin, dashboard_yaml())
+    sales = on("sales")
+    sales.get("/")
+    with websocket(sales, "/_stcore/stream?a=b") as ws:
+        ws.send_text("hello")
+        assert ws.receive_text() == "sales heard hello"
+        ws.send_text("again")
+        assert ws.receive_text() == "sales heard again"
+
+
+def test_each_dashboard_is_its_own_host(admin, on):
+    register(admin, dashboard_yaml("sales"))
+    register(admin, dashboard_yaml("ops"))
+    assert on("sales").get("/").status_code == 503
+    assert on("ops").get("/").status_code == 503
+    assert on("sales").get("/").json()["app"] == "sales"
+    assert on("ops").get("/").json()["app"] == "ops"
+    assert on("nothing-here").get("/").status_code == 404
+
+
+def test_scale_to_zero_after_the_idle_timeout_and_wake_on_open(admin, on, app, runner):
+    register(admin, dashboard_yaml(idle_timeout_seconds=120))
+    sales = on("sales")
+    sales.get("/")
+    assert sales.get("/").status_code == 200
+    assert app.state.sweep(time.time() + 100) == []  # used 100 seconds ago: stays
+    assert app.state.sweep(time.time() + 121) == ["sales"]
+    assert not runner.apps
+    assert admin.get("/api/dashboards/sales").json()["status"] == "stopped"
+
+    assert sales.get("/", headers=HTML).status_code == 503  # opening it wakes it
+    assert sales.get("/").status_code == 200
+    assert len(runner.started) == 2
+
+
+def test_an_open_websocket_counts_as_in_use(admin, on, app):
+    register(admin, dashboard_yaml(idle_timeout_seconds=60))
+    sales = on("sales")
+    sales.get("/")
+    with websocket(sales, "/stream") as ws:
+        ws.send_text("x")
+        ws.receive_text()
+        assert app.state.sweep(time.time() + 3600) == []  # idle for an hour, but open
+    assert app.state.sweep(time.time() + 30) == []  # closing it counts as use, just now
+    assert app.state.sweep(time.time() + 61) == ["sales"]
+
+
+def test_always_on_is_started_without_a_visit_and_never_swept(admin, app, runner):
+    register(admin, dashboard_yaml(always_on=True))
+    app.state.sweep()
+    assert runner.started[0]["job"].timeout_seconds is None  # no limit on one start
+    assert admin.get("/api/dashboards/sales").json()["status"] == "running"
+    assert app.state.sweep(time.time() + 86400) == []
+
+    admin.post("/api/dashboards/sales/stop")  # an admin stopping it is respected
+    app.state.sweep()
+    assert admin.get("/api/dashboards/sales").json()["status"] == "stopped"
+    admin.post("/api/dashboards/sales/start")
+    assert len(runner.started) == 2
+
+
+def test_always_on_is_restarted_after_a_crash_but_not_in_a_tight_loop(admin, app, runner):
+    register(admin, dashboard_yaml(always_on=True))
+    app.state.sweep()
+    handle = runner.started[0]["instance_id"]
+    runner.states[handle] = RunState(False, 1, "Traceback: boom")
+    app.state.sweep()
+    state = admin.get("/api/dashboards/sales").json()
+    assert state["status"] == "stopped" and "boom" in state["error"]
+    app.state.sweep(time.time() + 30)
+    assert len(runner.started) == 1
+    app.state.sweep(time.time() + 90)
+    assert len(runner.started) == 2
+
+
+def test_a_crashed_dashboard_shows_a_failure_page_and_can_be_retried(admin, on, runner):
+    register(admin, dashboard_yaml())
+    sales = on("sales")
+    sales.get("/")
+    runner.states[runner.started[0]["instance_id"]] = RunState(False, 3, "secret log line")
+    page = sales.get("/", headers=HTML)
+    assert page.status_code == 503 and "could not be started" in page.text
+    assert "secret log line" not in page.text  # the log tail is for the admin page only
+    assert "refresh" not in page.text and "retry-after" not in page.headers
+    assert len(runner.started) == 1  # not restarted by simply reloading
+    assert "secret log line" in admin.get("/api/dashboards/sales").json()["error"]
+
+    assert sales.post("/_dashyard/start").status_code == 303
+    assert sales.get("/").status_code == 200
+    assert len(runner.started) == 2
+
+
+def test_a_start_that_fails_is_reported(admin, on, runner):
+    register(admin, dashboard_yaml())
+    runner.fail_start = "docker run failed: no such image"
+    assert on("sales").get("/").status_code == 503
+    assert "no such image" in admin.get("/api/dashboards/sales").json()["error"]
+
+
+def test_a_container_that_never_answers_is_stopped(admin, on, app, runner, settings):
+    register(admin, dashboard_yaml())
+    runner.app_ready = False
+    sales = on("sales")
+    sales.get("/")
+    instance = app.state.storage.get_instance("sales")
+    instance.started_at = instance.started_at.replace(year=2020)
+    app.state.storage.put_instance(instance)
+    state = admin.get("/api/dashboards/sales").json()
+    assert state["status"] == "stopped" and "nothing answered HTTP on port 8501" in state["error"]
+    assert not runner.apps
+
+
+def test_reaching_the_backstop_lifetime_is_not_an_error(admin, on, runner, settings):
+    register(admin, dashboard_yaml())
+    sales = on("sales")
+    sales.get("/")
+    assert runner.started[0]["job"].timeout_seconds == settings.max_run_seconds
+    runner.states[runner.started[0]["instance_id"]] = RunState(
+        False, TIMEOUT_EXIT_CODE, "timed out"
+    )
+    assert admin.get("/api/dashboards/sales").json()["error"] is None
+    sales.get("/")
+    assert len(runner.started) == 2  # simply started again by the next visit
+
+
+def test_saving_a_changed_definition_stops_the_old_container(admin, on, runner):
+    register(admin, dashboard_yaml())
+    sales = on("sales")
+    sales.get("/")
+    assert register(admin, dashboard_yaml()).json()["status"] == "running"  # unchanged: untouched
+    assert register(admin, dashboard_yaml(image="sales:v2")).json()["status"] == "stopped"
+    sales.get("/")
+    assert runner.started[-1]["job"].image == "sales:v2"
+
+
+def test_deleting_stops_and_forgets(admin, on, runner):
+    register(admin, dashboard_yaml())
+    on("sales").get("/")
+    assert admin.delete("/api/dashboards/sales").status_code == 204
+    assert not runner.apps
+    assert admin.get("/api/dashboards/sales").status_code == 404
+    assert on("sales").get("/").status_code == 404
+    assert admin.delete("/api/dashboards/sales").status_code == 404
+
+
+def test_admin_ui_pages(on, example_yaml):
+    admin = on("admin", groups=["admins"])
+    home = admin.get("/")
+    assert "No dashboards yet" in home.text
+    # The page's buttons need its script, and it comes from dashyard itself, not a CDN.
+    assert "https://" not in home.text.split("<style>")[0]
+    script = admin.get("/_dashyard/htmx.js")
+    assert script.status_code == 200 and "htmx" in script.text and len(script.content) > 10000
+    assert "my-dashboard" in admin.get("/register").text
+
+    bad = admin.post("/register", data={"yaml": "name: login\nimage: x\nport: 1"})
+    assert bad.status_code == 422 and "reserved" in bad.text and "access" in bad.text
+    saved = admin.post("/register", data={"yaml": example_yaml})
+    assert (saved.status_code, saved.headers["location"]) == (303, "/dashboards/sales")
+
+    assert "http://sales.dash.test/" in admin.get("/").text
+    detail = admin.get("/dashboards/sales").text
+    assert "REGION_FILTER: EMEA" in detail and "stopped" in detail
+    assert "REGION_FILTER: EMEA" in admin.get("/register?dashboard=sales").text
+
+    assert "starting" in admin.post("/dashboards/sales/start").text
+    assert "running" in admin.get("/dashboards/sales/state").text
+    assert on("sales").get("/").status_code == 200
+    assert "stopped" in admin.post("/dashboards/sales/stop").text
+    assert admin.post("/dashboards/sales/delete").headers["location"] == "/"
+    assert admin.get("/dashboards/sales").status_code == 404
+
+
+def test_the_admin_ui_and_api_exist_only_on_the_admin_host(admin, on, app):
+    register(admin, dashboard_yaml())
+    assert on("").get("/").headers["location"] == "http://admin.dash.test/"
+    assert on("login").get("/").headers["location"] == "http://admin.dash.test/"
+    for host in ("", "login", "www", "not-a-dashboard"):
+        assert on(host).get("/api/dashboards").status_code == 404
+        assert on(host).get("/register").status_code == 404
+    # On a dashboard's host every path belongs to the dashboard.
+    assert on("sales").get("/api/dashboards").status_code == 503
+    assert on("sales").get("/api/dashboards").json()["path"] == "/api/dashboards"
+    # And the gateway cannot be addressed by path from another host.
+    assert admin.get("/_gateway/sales/").status_code == 404
+    assert on("").get("/_gateway/sales/").status_code == 404
+    assert on("evil.example").get("/").status_code == 404
+    assert on("").get("/healthz").json() == {"ok": True}

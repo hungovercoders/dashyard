@@ -1,0 +1,112 @@
+version: "3"
+
+vars:
+  EXAMPLE_IMAGE: dashyard-example-sales
+  # Override to dodge Docker Hub rate limits, e.g. public.ecr.aws/docker/library/python:3.12-slim
+  BASE_IMAGE: '{{.BASE_IMAGE | default "python:3.12-slim"}}'
+  EMULATOR_BASE_IMAGE: '{{.EMULATOR_BASE_IMAGE | default "amazonlinux:2023"}}'
+  # Extra `docker build` flags, e.g. "--network host" behind a proxy.
+  DOCKER_BUILD_FLAGS: '{{.DOCKER_BUILD_FLAGS | default ""}}'
+
+tasks:
+  default:
+    cmds: [task --list]
+    silent: true
+
+  setup:
+    desc: Install Python dependencies
+    cmds: [uv sync]
+
+  emulator:
+    desc: Build and start the AWS Emulator (used for local S3) in the background
+    env:
+      UID_GID:
+        sh: echo "$(id -u):$(id -g)"
+    cmds:
+      - mkdir -p .emulator
+      - docker build {{.DOCKER_BUILD_FLAGS}} --build-arg BASE_IMAGE={{.EMULATOR_BASE_IMAGE}} -t dashyard-aws-emulator emulator
+      - docker compose up -d --wait aws
+
+  up:
+    desc: Start the AWS Emulator and dashyard on http://admin.localhost:8000
+    deps: [setup, emulator]
+    cmds:
+      - uv run uvicorn --factory dashyard.app:create_app --host 127.0.0.1 --port 8000
+
+  down:
+    desc: Stop the dashboards and the AWS Emulator (its data is in memory, so this clears it)
+    cmds:
+      - docker ps -aq --filter label=dashyard.dashboard | xargs -r docker rm --force
+      - docker compose down
+
+  build-example:
+    desc: Build the example Streamlit dashboard image locally
+    cmds:
+      - docker build {{.DOCKER_BUILD_FLAGS}} --build-arg BASE_IMAGE={{.BASE_IMAGE}} -t {{.EXAMPLE_IMAGE}}:latest examples/sales
+
+  seed-example:
+    desc: Write the example Parquet data into the emulator's S3 (s3://dashyard-demo/sales/)
+    deps: [build-example]
+    cmds: [uv run python scripts/demo.py --seed-only]
+
+  demo:
+    desc: Seed example data, register the example dashboard and open it (needs `task up`)
+    deps: [build-example]
+    cmds: [uv run python scripts/demo.py]
+
+  lint:
+    desc: Ruff lint and format check
+    cmds:
+      - uv run ruff check .
+      - uv run ruff format --check .
+
+  fmt:
+    desc: Auto-format and fix lint
+    cmds:
+      - uv run ruff format .
+      - uv run ruff check --fix .
+
+  test:
+    desc: Run the tests (they use the AWS Emulator as their S3)
+    deps: [emulator]
+    cmds: ["uv run pytest {{.CLI_ARGS}}"]
+
+  # --- AWS ---------------------------------------------------------------------------
+  # See docs/deploy-aws.md. The stack needs a domain, a wildcard certificate and a sign-in
+  # provider, and the buckets dashboards may read:
+  #   task deploy -- -c domain=... -c certificate_arn=... -c oidc_issuer=... -c oidc_client_id=... -c data_buckets=...
+
+  synth:
+    desc: Synthesize the CloudFormation template (pass the -c settings after --)
+    cmds: ["cdk synth {{.CLI_ARGS}}"]
+
+  bootstrap:
+    desc: One-time CDK bootstrap of the account/region
+    cmds: [cdk bootstrap]
+
+  deploy:
+    desc: Deploy the stack (pass the -c settings after --)
+    cmds: ["cdk deploy --require-approval never {{.CLI_ARGS}}"]
+
+  destroy:
+    desc: Tear the stack down (the state bucket and the ECR repository are retained)
+    cmds: ["cdk destroy {{.CLI_ARGS}}"]
+
+  outputs:
+    desc: Print the stack outputs
+    cmds:
+      - aws cloudformation describe-stacks --stack-name dashyard --query "Stacks[0].Outputs[].[OutputKey,OutputValue]" --output table
+
+  push-example:
+    desc: Build the example dashboard image and push it to the stack's ECR repository
+    vars:
+      REPO:
+        sh: aws cloudformation describe-stacks --stack-name dashyard --query "Stacks[0].Outputs[?OutputKey=='EcrRepositoryUri'].OutputValue" --output text
+    cmds:
+      - aws ecr get-login-password | docker login --username AWS --password-stdin {{splitList "/" .REPO | first}}
+      - docker build {{.DOCKER_BUILD_FLAGS}} --platform linux/amd64 --build-arg BASE_IMAGE={{.BASE_IMAGE}} -t {{.REPO}}:sales examples/sales
+      - docker push {{.REPO}}:sales
+
+  verify-aws:
+    desc: "Check a real deployment end to end: task verify-aws -- --data s3://your-bucket/some/folder/ (needs DASHYARD_TOKEN)"
+    cmds: ["uv run python scripts/verify_aws.py {{.CLI_ARGS}}"]

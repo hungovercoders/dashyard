@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block title %}Register dashboard · dashyard{% endblock %}
+{% block main %}
+<div class="crumb"><a href="/">Dashboards</a> /</div>
+<h1>{{ "Edit " ~ editing if editing else "Register dashboard" }}</h1>
+<p class="sub">Paste your <code>dashboard.yaml</code>. Saving a name that already exists replaces
+  that dashboard and stops its container; the next visit starts the new one.</p>
+{% if errors %}
+<div class="card errors" role="alert">
+  <strong>Not saved. Fix {{ "this" if errors | length == 1 else "these" }} and try again:</strong>
+  <ul>{% for e in errors %}<li class="mono">{{ e }}</li>{% endfor %}</ul>
+</div>
+{% endif %}
+<form method="post" action="/register">
+  <div class="card"><textarea name="yaml" aria-label="dashboard.yaml" spellcheck="false" required>{{ yaml_text }}</textarea></div>
+  <p class="actions" style="margin-top: 14px">
+    <button>Save dashboard</button>
+    <a class="button quiet" href="{{ "/dashboards/" ~ editing if editing else "/" }}">Cancel</a>
+  </p>
+</form>
+{% if policy.image_registries %}
+<p class="sub">This dashyard only runs images from:
+  {% for r in policy.image_registries %}<code>{{ r }}</code>{{ ", " if not loop.last }}{% endfor %}</p>
+{% endif %}
+{% if policy.data_buckets %}
+<p class="sub">Dashboards here may only read these buckets:
+  {% for b in policy.data_buckets %}<code>{{ b }}</code>{{ ", " if not loop.last }}{% endfor %}</p>
+{% endif %}
+<p class="sub">The image must already be built and reachable by the runner (a local Docker image,
+  or an ECR URI in AWS). The fields and rules are in <code>docs/dashboard-contract.md</code>.</p>
+{% endblock %}

@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block title %}{{ title }} · dashyard{% endblock %}
+{% block head %}{% endblock %}
+{% block header %}{% endblock %}
+{% block main %}
+<div class="card box">
+  <h1>{{ title }}</h1>
+  <p class="sub">{{ detail }}</p>
+  {% if link %}<p><a class="button quiet" href="{{ link[0] }}">{{ link[1] }}</a></p>{% endif %}
+</div>
+{% endblock %}
