@@ -27,7 +27,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 import httpx
 from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Path, Request, WebSocket
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
 from . import contract, proxy
@@ -447,6 +447,16 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
     @app.get(f"{INTERNAL}logout", dependencies=[Depends(admin_host)])
     def admin_logout():
         return close_session()
+
+    @app.get(f"{INTERNAL}htmx.js", dependencies=[Depends(admin_host)])
+    def htmx():
+        """htmx 2.0.4 (0BSD licence), shipped with dashyard: the admin UI's buttons must
+        not depend on reaching a CDN."""
+        return FileResponse(
+            FsPath(__file__).parent / "static" / "htmx.min.js",
+            media_type="text/javascript",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
 
     @app.post("/dev/token", dependencies=[Depends(admin_host)])
     def dev_token():

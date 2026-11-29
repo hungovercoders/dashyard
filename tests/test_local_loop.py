@@ -204,7 +204,12 @@ def test_deleting_stops_and_forgets(admin, on, runner):
 
 def test_admin_ui_pages(on, example_yaml):
     admin = on("admin", groups=["admins"])
-    assert "No dashboards yet" in admin.get("/").text
+    home = admin.get("/")
+    assert "No dashboards yet" in home.text
+    # The page's buttons need its script, and it comes from dashyard itself, not a CDN.
+    assert "https://" not in home.text.split("<style>")[0]
+    script = admin.get("/_dashyard/htmx.js")
+    assert script.status_code == 200 and "htmx" in script.text and len(script.content) > 10000
     assert "my-dashboard" in admin.get("/register").text
 
     bad = admin.post("/register", data={"yaml": "name: login\nimage: x\nport: 1"})
