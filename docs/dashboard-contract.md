@@ -24,9 +24,9 @@ env: { REGION_FILTER: "EMEA" }   # plain settings; no secrets in v0
 | Field | Required | Default | Rules |
 | --- | --- | --- | --- |
 | `name` | yes | | 1-40 characters: lowercase letters, digits and hyphens; starts with a letter, does not end with a hyphen. Not one of the reserved names `login`, `auth`, `admin`, `www`, `api`. |
-| `image` | yes | | An image the runner can pull: a local Docker image, or an ECR URI in AWS. No spaces. |
+| `image` | yes | | An image the runner can pull: a local Docker image, or an ECR URI in AWS. No spaces. Must come from a registry this dashyard allows (see below). |
 | `port` | yes | | 1-65535. The port the container listens on. |
-| `data` | no | `[]` | Up to 20 S3 locations, each `s3://bucket/` or `s3://bucket/folder/`. A folder must end with `/`. No wildcards. Not dashyard's own bucket. |
+| `data` | no | `[]` | Up to 20 S3 locations, each `s3://bucket/` or `s3://bucket/folder/`. A folder must end with `/`. No wildcards. Not dashyard's own bucket. Only buckets this dashyard allows (see below). |
 | `access.groups` | yes | | At least one group. A person may view the dashboard if their sign-in token lists any of them. There are no public dashboards. |
 | `cpu` | no | `256` | Fargate CPU units: 256, 512, 1024, 2048 or 4096. |
 | `memory` | no | `512` | MiB, and a size Fargate allows for that `cpu` (see below). |
@@ -46,6 +46,32 @@ Valid sizes (enforced locally too, so what validates on a laptop runs in AWS):
 | 2048 | 4096 to 16384, in steps of 1024 |
 | 4096 | 8192 to 30720, in steps of 1024 |
 
+## What a deployment allows
+
+Two allowlists are set where dashyard is deployed, not in `dashboard.yaml`, and apply to
+everyone: administrators and deploying repositories alike.
+
+| Setting | Limits | Example |
+| --- | --- | --- |
+| `DASHYARD_DATA_BUCKETS` | The buckets `data` may name. | `sales-data,shared-data` |
+| `DASHYARD_IMAGE_REGISTRIES` | Where `image` may come from. | `123456789012.dkr.ecr.eu-west-1.amazonaws.com/dashboards,grafana/` |
+
+Both are comma-separated. Empty or `*` means no restriction, which is the default
+locally. The AWS stack always sets both: you must name the data buckets, and images
+default to the stack's own ECR repository only (see [deploying to AWS](deploy-aws.md)).
+
+An image is compared with each registry entry **as it is written**, up to a boundary: the
+entry `example.com/team` allows `example.com/team:v1`, `example.com/team@sha256:...` and
+`example.com/team/app:v1`, but not `example.com/team-other:v1`. An entry ending in `/`
+allows everything under it. Docker's shorthand is not expanded: `grafana/` allows
+`grafana/grafana:11` and not `docker.io/grafana/grafana:11`.
+
+Both are checked when a dashboard is registered and again each time it starts, so
+narrowing a list stops dashboards that no longer fit (they show the reason on their admin
+page). In AWS the bucket list is also built into the permissions boundary of every
+dashboard's role, so IAM enforces it whatever dashyard does. The registry list is
+enforced by dashyard alone.
+
 ## Validation
 
 A `dashboard.yaml` is checked when it is registered, and everything wrong with it is
@@ -56,6 +82,8 @@ name: 'login' is reserved by dashyard; choose another name
 port: Input should be less than or equal to 65535
 data: 's3://bucket/sales' must end with '/': a location is a folder, so that 'sales/' does not also cover 'sales-private/'
 access.groups: List should have at least 1 item after validation, not 0
+data: the bucket 'payroll' is not one this dashyard lets dashboards read. Allowed: sales-data, shared-data
+image: 'nginx:latest' is not from a registry this dashyard runs images from. Allowed: 123456789012.dkr.ecr.eu-west-1.amazonaws.com/dashboards
 env: DB_PASSWORD looks like a secret. dashyard v0 has no secrets management: env values are stored and shown as plain text
 colour: Extra inputs are not permitted
 ```

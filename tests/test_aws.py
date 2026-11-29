@@ -7,6 +7,7 @@ None of this proves a real deployment works. `task verify-aws` does that, agains
 import json
 import sys
 from pathlib import Path
+from unittest.mock import ANY
 
 import aws_cdk as cdk
 import pytest
@@ -24,6 +25,7 @@ CONFIG = {
     "certificate_arn": "arn:aws:acm:eu-west-1:111122223333:certificate/abc",
     "oidc_issuer": "https://id.example.com",
     "oidc_client_id": "dashyard",
+    "data_buckets": "sales-data, shared-data",
 }
 BOUNDARY = "arn:aws:iam::111122223333:policy/boundary"
 
@@ -101,6 +103,40 @@ def test_dashboard_tasks_accept_connections_from_dashyard_only(template):
     assert network["SecurityGroups"][0]["Fn::GetAtt"][0] == source
 
 
+def _environment(template: Template) -> dict:
+    return {
+        e["Name"]: e["Value"]
+        for d in template.find_resources("AWS::ECS::TaskDefinition").values()
+        for c in d["Properties"]["ContainerDefinitions"]
+        for e in c.get("Environment", [])
+    }
+
+
+def test_the_allowlists_reach_dashyard_and_default_to_the_stacks_own_registry(template):
+    environment = _environment(template)
+    assert environment["DASHYARD_DATA_BUCKETS"] == "sales-data,shared-data"
+    registries = environment["DASHYARD_IMAGE_REGISTRIES"]
+    # The stack's own ECR repository, and nothing after it.
+    assert "Dashboards" in str(registries) and registries["Fn::Join"][1][-1] == {"Ref": ANY}
+
+    more = {**CONFIG, "image_registries": "public.ecr.aws/my-org/, grafana/"}
+    environment = _environment(Template.from_stack(DashyardStack(cdk.App(), "dashyard", **more)))
+    joined = str(environment["DASHYARD_IMAGE_REGISTRIES"])
+    assert "Dashboards" in joined and "public.ecr.aws/my-org/,grafana/" in joined
+
+
+def test_any_bucket_or_registry_has_to_be_asked_for_by_name(template):
+    wide = {**CONFIG, "data_buckets": "*", "image_registries": "*"}
+    open_template = Template.from_stack(DashyardStack(cdk.App(), "dashyard", **wide))
+    allow, deny = _statements(open_template, "DashboardBoundary")
+    assert allow["Resource"] == "*" and deny["Effect"] == "Deny"  # still never its own bucket
+    environment = _environment(open_template)
+    assert environment["DASHYARD_DATA_BUCKETS"] == "*"
+    assert environment["DASHYARD_IMAGE_REGISTRIES"] == "*"
+    with pytest.raises(StackConfigError, match="not a bucket name"):
+        DashyardStack(cdk.App(), "dashyard", **{**CONFIG, "data_buckets": "s3://sales-data/"})
+
+
 def _statements(template: Template, logical_id_part: str) -> list[dict]:
     found = []
     for kind in ("AWS::IAM::Policy", "AWS::IAM::ManagedPolicy"):
@@ -110,9 +146,15 @@ def _statements(template: Template, logical_id_part: str) -> list[dict]:
     return found
 
 
-def test_the_boundary_caps_dashboards_at_read_only_s3(template):
+def test_the_boundary_caps_dashboards_at_read_only_s3_in_the_allowed_buckets(template):
     allow, deny = _statements(template, "DashboardBoundary")
-    assert allow["Effect"] == "Allow" and allow["Resource"] == "*"
+    assert allow["Effect"] == "Allow"
+    assert allow["Resource"] == [
+        "arn:aws:s3:::sales-data",
+        "arn:aws:s3:::sales-data/*",
+        "arn:aws:s3:::shared-data",
+        "arn:aws:s3:::shared-data/*",
+    ]
     assert sorted(allow["Action"]) == ["s3:GetBucketLocation", "s3:GetObject", "s3:ListBucket"]
     assert deny["Effect"] == "Deny" and deny["Action"] == "s3:*"  # never dashyard's own bucket
     assert "State" in json.dumps(deny["Resource"])

@@ -208,3 +208,91 @@ def test_a_form_that_is_not_text_is_a_validation_error_not_a_crash(on):
             headers={"Content-Type": "application/x-www-form-urlencoded"},
         )
         assert response.status_code == 422 and "Not saved" in response.text
+
+
+# --- what a deployment allows any dashboard --------------------------------------------
+
+
+@pytest.fixture
+def restricted(settings, storage, runner, provider, github):
+    """An app that only runs images from one registry and only reads one bucket, with its
+    admin API client and a way to act as a GitHub workflow."""
+    limits = dataclasses.replace(
+        settings, data_buckets="sales-data", image_registries="registry.test/team"
+    )
+    app = create_app(limits, runner)
+    api = TestClient(app, base_url=f"http://admin.{DOMAIN}", follow_redirects=False)
+    api.headers["Authorization"] = f"Bearer {provider.id_token(groups=['admins'])}"
+    return app, api
+
+
+GOOD = {"image": "registry.test/team/sales:1", "data": ["s3://sales-data/2026/"]}
+
+
+def test_nobody_can_register_outside_the_allowlists(restricted, github, runner):
+    app, api = restricted
+    assert register(api, dashboard_yaml("sales", **GOOD)).status_code == 201
+
+    for change in ({"image": "docker.io/evil/miner:1"}, {"data": ["s3://payroll/"]}):
+        refused = register(api, dashboard_yaml("sales", **{**GOOD, **change}))  # even an admin
+        assert refused.status_code == 422, refused.text
+        assert "Allowed:" in refused.json()["errors"][0]
+    both = register(api, dashboard_yaml("other", image="evil:1", data=["s3://payroll/"]))
+    assert len(both.json()["errors"]) == 2
+
+    # Nor a repository that is allowed to deploy this very dashboard.
+    api.put("/api/deployers", content="sales:\n  - repository: my-org/sales\n")
+    token = github.id_token(
+        aud=f"http://admin.{DOMAIN}",
+        repository="my-org/sales",
+        ref="refs/heads/main",
+        repository_id="1",
+    )
+    ci = TestClient(
+        app, base_url=f"http://admin.{DOMAIN}", headers={"Authorization": f"Bearer {token}"}
+    )
+    assert (
+        register(ci, dashboard_yaml("sales", **{**GOOD, "data": ["s3://payroll/"]})).status_code
+        == 422
+    )
+    assert register(ci, dashboard_yaml("sales", **{**GOOD, "image": "evil:2"})).status_code == 422
+    assert (
+        register(
+            ci, dashboard_yaml("sales", **{**GOOD, "image": "registry.test/team/sales:2"})
+        ).status_code
+        == 201
+    )
+
+    stored = api.get("/api/dashboards/sales").json()
+    assert (stored["image"], stored["data"]) == (
+        "registry.test/team/sales:2",
+        ["s3://sales-data/2026/"],
+    )
+    assert all(
+        job.data == ("s3://sales-data/2026/",) for job in runner.prepared
+    )  # no role for more
+
+    ui = TestClient(app, base_url=f"http://admin.{DOMAIN}", headers=dict(api.headers))
+    form = ui.get("/register").text
+    assert "registry.test/team" in form and "sales-data" in form
+
+
+def test_a_dashboard_registered_before_the_allowlists_narrowed_does_not_start(
+    settings, storage, runner, provider, admin, on
+):
+    register(admin, dashboard_yaml("sales", image="old.example/sales:1", data=["s3://anything/"]))
+    limits = dataclasses.replace(
+        settings, data_buckets="sales-data", image_registries="registry.test/team"
+    )
+    stricter = create_app(limits, runner)  # dashyard redeployed with allowlists
+    sales = TestClient(
+        stricter,
+        base_url=f"http://sales.{DOMAIN}",
+        cookies=on("sales").cookies,
+        follow_redirects=False,
+    )
+    assert sales.get("/", headers=HTML).status_code == 503
+    assert stricter.state.sweep() == [] and runner.started == []
+    api = TestClient(stricter, base_url=f"http://admin.{DOMAIN}", headers=dict(admin.headers))
+    error = api.get("/api/dashboards/sales").json()["error"]
+    assert "no longer allowed here" in error and "'anything'" in error and "old.example" in error

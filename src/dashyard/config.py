@@ -20,6 +20,13 @@ class Settings:
     # at login.<domain>.
     domain: str = field(default_factory=lambda: _env("DASHYARD_DOMAIN", "localhost:8000"))
     https: bool = field(default_factory=lambda: _env("DASHYARD_HTTPS") == "true")
+    # What any dashboard may be given, whoever registers it. Comma-separated; empty or "*"
+    # means no restriction (the default locally; the AWS stack always sets both).
+    #   data buckets: the only S3 buckets a dashboard's `data` may name
+    #   image registries: the only places a dashboard's `image` may come from, as written
+    #     in dashboard.yaml, e.g. "123456789012.dkr.ecr.eu-west-1.amazonaws.com/dashboards"
+    data_buckets: str = field(default_factory=lambda: _env("DASHYARD_DATA_BUCKETS"))
+    image_registries: str = field(default_factory=lambda: _env("DASHYARD_IMAGE_REGISTRIES"))
     # A container that has not answered an HTTP request this long after starting is stopped.
     start_timeout_seconds: int = field(
         default_factory=lambda: int(_env("DASHYARD_START_TIMEOUT_SECONDS", "300"))

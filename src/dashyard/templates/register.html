@@ -18,6 +18,14 @@
     <a class="button quiet" href="{{ "/dashboards/" ~ editing if editing else "/" }}">Cancel</a>
   </p>
 </form>
+{% if policy.image_registries %}
+<p class="sub">This dashyard only runs images from:
+  {% for r in policy.image_registries %}<code>{{ r }}</code>{{ ", " if not loop.last }}{% endfor %}</p>
+{% endif %}
+{% if policy.data_buckets %}
+<p class="sub">Dashboards here may only read these buckets:
+  {% for b in policy.data_buckets %}<code>{{ b }}</code>{{ ", " if not loop.last }}{% endfor %}</p>
+{% endif %}
 <p class="sub">The image must already be built and reachable by the runner (a local Docker image,
   or an ECR URI in AWS). The fields and rules are in <code>docs/dashboard-contract.md</code>.</p>
 {% endblock %}

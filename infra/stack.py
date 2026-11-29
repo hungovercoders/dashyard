@@ -5,6 +5,7 @@ and no VPC endpoints to pay for. Nothing can connect in to a dashboard task exce
 dashyard itself, but egress is open. Private subnets and egress controls are the next step.
 """
 
+import re
 from pathlib import Path
 
 from aws_cdk import CfnOutput, Duration, RemovalPolicy, Stack
@@ -39,6 +40,8 @@ class DashyardStack(Stack):
         certificate_arn: str | None,
         oidc_issuer: str | None,
         oidc_client_id: str | None,
+        data_buckets: str | None,
+        image_registries: str | None = None,
         oidc_groups_claim: str | None = None,
         admin_groups: str | None = None,
         **kwargs,
@@ -66,8 +69,19 @@ class DashyardStack(Stack):
                 "  -c oidc_client_id=...\n"
                 "       the client registered with that provider for dashyard"
             )
+        buckets = [b.strip() for b in (data_buckets or "").split(",") if b.strip()]
+        if not buckets:
+            missing.append(
+                "  -c data_buckets=bucket-a,bucket-b\n"
+                "       the only S3 buckets dashboards may be given read access to. Say * to "
+                "allow any bucket this account can read"
+            )
         if missing:
             raise StackConfigError("\n".join(["these are required:", *missing]))
+        any_bucket = "*" in buckets
+        for bucket in buckets:
+            if bucket != "*" and not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", bucket):
+                raise StackConfigError(f"data_buckets: '{bucket}' is not a bucket name")
 
         vpc = ec2.Vpc(
             self,
@@ -88,6 +102,7 @@ class DashyardStack(Stack):
             removal_policy=RemovalPolicy.RETAIN,
         )
         repo = ecr.Repository(self, "Dashboards", removal_policy=RemovalPolicy.RETAIN)
+        registries = [r.strip() for r in (image_registries or "").split(",") if r.strip()]
         cluster = ecs.Cluster(self, "Cluster", vpc=vpc)
 
         # --- the task template ---------------------------------------------------------
@@ -153,7 +168,13 @@ class DashyardStack(Stack):
         # --- what a dashboard's role can ever be allowed ---------------------------------
         # dashyard creates one role per dashboard, with a policy for its data locations.
         # This boundary caps every one of them, whatever policy it is given: read-only S3,
-        # and never dashyard's own bucket.
+        # only in the buckets named at deploy time, and never dashyard's own bucket. So the
+        # bucket allowlist holds in IAM itself, not only in dashyard's validation.
+        readable = (
+            ["*"]
+            if any_bucket
+            else [f"arn:aws:s3:::{b}{suffix}" for b in buckets for suffix in ("", "/*")]
+        )
         boundary = iam.ManagedPolicy(
             self,
             "DashboardBoundary",
@@ -161,7 +182,7 @@ class DashyardStack(Stack):
             statements=[
                 iam.PolicyStatement(
                     actions=["s3:GetObject", "s3:ListBucket", "s3:GetBucketLocation"],
-                    resources=["*"],
+                    resources=readable,
                 ),
                 iam.PolicyStatement(
                     effect=iam.Effect.DENY,
@@ -208,6 +229,12 @@ class DashyardStack(Stack):
                     "DASHYARD_OIDC_CLIENT_ID": oidc_client_id,
                     "DASHYARD_OIDC_GROUPS_CLAIM": oidc_groups_claim or "groups",
                     "DASHYARD_ADMIN_GROUPS": admin_groups or "admins",
+                    "DASHYARD_DATA_BUCKETS": "*" if any_bucket else ",".join(buckets),
+                    # Images come from this stack's repository, plus whatever else was
+                    # named at deploy time (nothing, unless you say so).
+                    "DASHYARD_IMAGE_REGISTRIES": ",".join(
+                        [repo.repository_uri, *registries] if "*" not in registries else ["*"]
+                    ),
                     "DASHYARD_ECS_CLUSTER": cluster.cluster_name,
                     "DASHYARD_TASK_TEMPLATE": template.family,
                     "DASHYARD_SUBNETS": ",".join(s.subnet_id for s in vpc.public_subnets),

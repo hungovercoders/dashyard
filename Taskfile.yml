@@ -73,7 +73,8 @@ tasks:
 
   # --- AWS ---------------------------------------------------------------------------
   # See docs/deploy-aws.md. The stack needs a domain, a wildcard certificate and a sign-in
-  # provider: task deploy -- -c domain=... -c certificate_arn=... -c oidc_issuer=... -c oidc_client_id=...
+  # provider, and the buckets dashboards may read:
+  #   task deploy -- -c domain=... -c certificate_arn=... -c oidc_issuer=... -c oidc_client_id=... -c data_buckets=...
 
   synth:
     desc: Synthesize the CloudFormation template (pass the -c settings after --)

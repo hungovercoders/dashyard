@@ -175,6 +175,11 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
     if not settings.is_aws:
         storage.ensure_bucket()
     auth = Auth(settings, settings.session_secret or storage.secret())
+    policy = contract.Policy(
+        state_bucket=settings.bucket,
+        data_buckets=contract.Policy.allowlist(settings.data_buckets),
+        image_registries=contract.Policy.allowlist(settings.image_registries),
+    )
     admin_groups = [g.strip() for g in settings.admin_groups.split(",") if g.strip()]
 
     @asynccontextmanager
@@ -496,7 +501,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
 
     def register(text: str) -> DashboardSpec:
         """Save a dashboard.yaml. A running container is stopped so the next start uses it."""
-        spec = contract.parse_dashboard(text, state_bucket=settings.bucket)
+        spec = contract.parse_dashboard(text, policy)
         if storage.get_dashboard_text(spec.name) != text:
             runner.prepare(job_for(spec))  # in AWS: its role, limited to its data locations
             storage.put_dashboard(spec.name, text)
@@ -610,6 +615,10 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
                 "DASHYARD_VIEWER_PUBLIC_KEY": auth.viewer_public_key,
             }
             try:
+                # The allowlists may have been narrowed since this was registered.
+                problems = contract.policy_problems(spec, policy)
+                if problems:
+                    raise RuntimeError("no longer allowed here. " + "; ".join(problems))
                 inst.handle = runner.start(job_for(spec), inst.instance_id, env)
             except Exception as e:  # noqa: BLE001 - any start failure is shown to the admin
                 inst.status, inst.error = "stopped", f"could not start: {e}"
@@ -820,7 +829,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
             admin_viewer(request)
         try:
             text = body.decode()
-            spec = contract.parse_dashboard(text, state_bucket=settings.bucket)
+            spec = contract.parse_dashboard(text, policy)
             if workflow is not None:
                 may_deploy(workflow, spec.name)
             spec = register(text)
@@ -942,6 +951,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
             "register.html",
             yaml_text=text or STARTER_YAML,
             editing=dashboard if text else None,
+            policy=policy,
         )
 
     @admin.post("/register", response_class=HTMLResponse)
@@ -950,7 +960,9 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         try:
             spec = register(text)
         except ContractError as e:
-            return page(request, "register.html", 422, yaml_text=text, errors=e.errors)
+            return page(
+                request, "register.html", 422, yaml_text=text, errors=e.errors, policy=policy
+            )
         return RedirectResponse(f"/dashboards/{spec.name}", status_code=303)
 
     @admin.get("/deployers", response_class=HTMLResponse)

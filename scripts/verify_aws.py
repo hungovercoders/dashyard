@@ -95,6 +95,40 @@ def main() -> None:
         len(sources) == 1, "they accept connections from exactly one security group", str(sources)
     )
 
+    print("the allowlists")
+    probe = {"name": NAME, "port": 80, "access": {"groups": ["dashyard-verify-nobody"]}}
+    outside = {
+        **probe,
+        "image": f"{out['EcrRepositoryUri']}:sales",
+        "data": ["s3://dashyard-verify-not-an-allowed-bucket/"],
+    }
+    status, body = http("POST", api, token, json.dumps(outside).encode())
+    check(
+        status == 422,
+        "a bucket outside data_buckets is refused",
+        f"got {status} (201 means data_buckets is *): {body[:300]}",
+    )
+    foreign = {**probe, "image": "dashyard-verify.example/not-allowed:1"}
+    status, body = http("POST", api, token, json.dumps(foreign).encode())
+    check(
+        status == 422,
+        "an image outside image_registries is refused",
+        f"got {status} (201 means image_registries is *): {body[:300]}",
+    )
+    http("DELETE", f"{api}/{NAME}", token)
+    boundary = iam.get_policy(PolicyArn=out["DashboardBoundaryArn"])["Policy"]
+    version = iam.get_policy_version(
+        PolicyArn=boundary["Arn"], VersionId=boundary["DefaultVersionId"]
+    )
+    allow = next(
+        s for s in version["PolicyVersion"]["Document"]["Statement"] if s["Effect"] == "Allow"
+    )
+    check(
+        allow["Resource"] != "*",
+        "the permissions boundary names the allowed buckets",
+        "it allows any bucket (data_buckets is *)",
+    )
+
     print("registering and starting the example dashboard")
     definition = {
         "name": NAME,

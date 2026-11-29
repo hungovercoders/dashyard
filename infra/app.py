@@ -1,7 +1,7 @@
 """CDK entry point. Context is passed as -c name=value; see docs/deploy-aws.md.
 
-Required: domain, certificate_arn, oidc_issuer, oidc_client_id.
-Optional: oidc_groups_claim, admin_groups.
+Required: domain, certificate_arn, oidc_issuer, oidc_client_id, data_buckets.
+Optional: image_registries, oidc_groups_claim, admin_groups.
 """
 
 import sys
@@ -19,6 +19,8 @@ try:
         certificate_arn=context("certificate_arn"),
         oidc_issuer=context("oidc_issuer"),
         oidc_client_id=context("oidc_client_id"),
+        data_buckets=context("data_buckets"),
+        image_registries=context("image_registries"),
         oidc_groups_claim=context("oidc_groups_claim"),
         admin_groups=context("admin_groups"),
     )

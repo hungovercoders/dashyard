@@ -19,9 +19,11 @@ to find them quickly. Please report what breaks.
    to. Its ARN is a required setting.
 3. **An OpenID Connect provider** with a client registered for dashyard, whose redirect
    URI is `https://login.dash.example.com/auth/callback`. See [sign-in](sign-in.md).
-4. Docker, Node (for the CDK CLI) and AWS credentials. `mise install` gets the tools.
+4. **The names of the S3 buckets** dashboards may read. Nothing outside this list can be
+   given to a dashboard, by anyone.
+5. Docker, Node (for the CDK CLI) and AWS credentials. `mise install` gets the tools.
 
-The stack refuses to synthesize without the first three, and says which are missing.
+The stack refuses to synthesize without the first four, and says which are missing.
 
 ## Deploy
 
@@ -31,11 +33,20 @@ task deploy -- \
   -c domain=dash.example.com \
   -c certificate_arn=arn:aws:acm:eu-west-1:123456789012:certificate/... \
   -c oidc_issuer=https://id.example.com \
-  -c oidc_client_id=dashyard
+  -c oidc_client_id=dashyard \
+  -c data_buckets=sales-data,shared-data
 ```
 
-Optional: `-c oidc_groups_claim=...` (default `groups`) and `-c admin_groups=a,b`
-(default `admins`).
+Optional:
+
+- `-c image_registries=public.ecr.aws/my-org/,grafana/`: more places images may come
+  from. Without it, only the stack's own ECR repository. See
+  [what a deployment allows](dashboard-contract.md#what-a-deployment-allows).
+- `-c oidc_groups_claim=...` (default `groups`) and `-c admin_groups=a,b` (default
+  `admins`).
+
+`data_buckets=*` and `image_registries=*` lift a restriction; you have to ask for that by
+name. Changing either list is a redeploy.
 
 Then **point `*.dash.example.com` at the load balancer**: a wildcard CNAME (or a Route 53
 alias) to the `LoadBalancerDnsName` output. The stack does not manage DNS.
@@ -53,7 +64,7 @@ alias) to the `LoadBalancerDnsName` output. The stack does not manage DNS.
 | dashyard | One Fargate task behind an Application Load Balancer: HTTPS with your certificate, HTTP redirected, idle timeout 10 minutes so quiet WebSockets survive. |
 | Task template | Copied for each dashboard, with its image, port, size and role. Includes a sidecar that stops a task after 12 hours as a backstop (not for `always_on`). |
 | Security groups | Dashboard tasks accept connections from dashyard's tasks only. No address range is allowed in. |
-| Permissions boundary | The most any dashboard's role can be allowed: read-only S3, never dashyard's bucket. |
+| Permissions boundary | The most any dashboard's role can be allowed: read-only S3, in the buckets you named, never dashyard's bucket. |
 | Log group | Dashboard containers' output, kept one month. |
 
 ## How a dashboard gets its S3 access
@@ -71,19 +82,24 @@ This means **dashyard can create IAM roles**. What limits that:
 - only with the stack's permissions boundary attached, and it cannot remove or replace
   the boundary, attach managed policies, or change who may assume a role afterwards;
 - the boundary allows `s3:GetObject`, `s3:ListBucket` and `s3:GetBucketLocation` and
-  nothing else, and denies dashyard's own bucket.
+  nothing else, only in the buckets named in `data_buckets`, and denies dashyard's own
+  bucket.
 
-So the worst a compromised dashyard could arrange is read access to S3 in this account.
-That is the same reach the alternative design had (one shared role that dashyard assumes
-for an hour at a time must itself be able to read every bucket a dashboard might name),
-without its one-hour limit. It does not hold if other accounts' bucket policies trust
-this account broadly. An allowlist of data buckets at deploy time would narrow it
-further; it is not there yet.
+So the worst a compromised dashyard could arrange is read access to the buckets you
+listed at deploy time. Changing that list takes a deploy of the stack, which dashyard
+cannot do. (With `data_buckets=*` the limit is read access to any S3 this account can
+reach, including other accounts' buckets that trust it.)
+
+The registry allowlist is different: IAM cannot say which public images a task may
+pull, so it is enforced by dashyard's validation only. It stops an administrator or a
+deploying repository from running an arbitrary image; it would not stop a compromised
+dashyard.
 
 dashyard's own role can read and write its state bucket, run and stop tasks in its
 cluster, and manage those roles. It has no access to any dashboard's data.
 
-Dashboard images must be in the stack's ECR repository (`EcrRepositoryUri`), or public.
+Dashboard images must be in the stack's ECR repository (`EcrRepositoryUri`), or public
+and under an entry of `image_registries`.
 
 ## Check a real deployment
 
@@ -96,7 +112,7 @@ task verify-aws -- --data s3://your-bucket/some/folder/
 It registers a throwaway dashboard, starts it, and checks from the outside: that
 dashboard tasks accept connections from one security group only; that IAM itself says
 the dashboard's role can read its location and cannot read elsewhere, write, or touch
-dashyard's bucket; that the task runs with that role and no keys in its environment;
+dashyard's bucket; that a bucket or image outside the allowlists is refused; that the task runs with that role and no keys in its environment;
 that nothing is served without signing in; and that removing the dashboard removes its
 role. It prints each check and exits non-zero if any fails.
 

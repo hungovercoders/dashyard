@@ -5,6 +5,7 @@ See docs/dashboard-contract.md. Validation reports every problem at once, in pla
 
 import re
 import secrets
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal
 
@@ -177,8 +178,68 @@ def _messages(e: ValidationError) -> list[str]:
     return out
 
 
-def parse_dashboard(text: str, *, state_bucket: str | None = None) -> DashboardSpec:
-    """Validate a dashboard.yaml. Raises ContractError listing everything wrong with it."""
+@dataclass(frozen=True)
+class Policy:
+    """What this deployment allows any dashboard, whoever registers it.
+
+    ``data_buckets`` and ``image_registries`` are allowlists; None means no restriction.
+    """
+
+    state_bucket: str | None = None  # dashyard's own bucket: never a dashboard's data
+    data_buckets: tuple[str, ...] | None = None
+    image_registries: tuple[str, ...] | None = None
+
+    @staticmethod
+    def allowlist(setting: str) -> tuple[str, ...] | None:
+        """A comma-separated setting as an allowlist. Empty or ``*`` means anything."""
+        items = tuple(item.strip() for item in setting.split(",") if item.strip())
+        return None if not items or "*" in items else items
+
+
+def image_allowed(image: str, registries: tuple[str, ...]) -> bool:
+    """True if the image reference is one of ``registries`` or lies under one.
+
+    Entries are compared as written, up to a boundary: ``example.com/team`` covers
+    ``example.com/team:v1`` and ``example.com/team/app@sha256:...`` but not
+    ``example.com/team-evil``.
+    """
+    for registry in registries:
+        if image == registry or (
+            image.startswith(registry) and (registry.endswith("/") or image[len(registry)] in ":@/")
+        ):
+            return True
+    return False
+
+
+def policy_problems(spec: "DashboardSpec", policy: Policy) -> list[str]:
+    """Everything about a valid dashboard.yaml that this deployment does not allow."""
+    problems = []
+    for uri in spec.data:
+        bucket = split_s3_uri(uri)[0]
+        if bucket == policy.state_bucket:
+            problems.append(
+                f"data: s3://{bucket}/ is dashyard's own bucket; a dashboard may not read it"
+            )
+        elif policy.data_buckets is not None and bucket not in policy.data_buckets:
+            problems.append(
+                f"data: the bucket '{bucket}' is not one this dashyard lets dashboards read. "
+                f"Allowed: {', '.join(policy.data_buckets)}"
+            )
+    if policy.image_registries is not None and not image_allowed(
+        spec.image, policy.image_registries
+    ):
+        problems.append(
+            f"image: '{spec.image}' is not from a registry this dashyard runs images from. "
+            f"Allowed: {', '.join(policy.image_registries)}"
+        )
+    return problems
+
+
+def parse_dashboard(text: str, policy: Policy | None = None) -> DashboardSpec:
+    """Validate a dashboard.yaml. Raises ContractError listing everything wrong with it.
+
+    With a ``policy`` it must also be something this deployment allows; without one (a
+    definition read back from storage) only the format is checked."""
     try:
         data = yaml.safe_load(text)
     except yaml.YAMLError as e:
@@ -189,10 +250,9 @@ def parse_dashboard(text: str, *, state_bucket: str | None = None) -> DashboardS
         spec = DashboardSpec.model_validate(data)
     except ValidationError as e:
         raise ContractError(_messages(e)) from e
-    if state_bucket and any(split_s3_uri(uri)[0] == state_bucket for uri in spec.data):
-        raise ContractError(
-            [f"data: s3://{state_bucket}/ is dashyard's own bucket; a dashboard may not read it"]
-        )
+    problems = policy_problems(spec, policy) if policy else []
+    if problems:
+        raise ContractError(problems)
     return spec
 
 
