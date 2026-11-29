@@ -27,6 +27,12 @@ class Settings:
     #     in dashboard.yaml, e.g. "123456789012.dkr.ecr.eu-west-1.amazonaws.com/dashboards"
     data_buckets: str = field(default_factory=lambda: _env("DASHYARD_DATA_BUCKETS"))
     image_registries: str = field(default_factory=lambda: _env("DASHYARD_IMAGE_REGISTRIES"))
+    # "true": a dashboard's image must be named by digest (repo@sha256:...), not by a tag
+    # that can later point at different code. Off locally, where images are built in place
+    # and have no digest; the AWS stack turns it on.
+    require_digests: bool = field(
+        default_factory=lambda: _env("DASHYARD_REQUIRE_DIGESTS") == "true"
+    )
     # A container that has not answered an HTTP request this long after starting is stopped.
     start_timeout_seconds: int = field(
         default_factory=lambda: int(_env("DASHYARD_START_TIMEOUT_SECONDS", "300"))

@@ -12,7 +12,7 @@ is looking.
 
 ```yaml
 name: sales                      # becomes the address: sales.<your apps domain>
-image: 123456789012.dkr.ecr.eu-west-1.amazonaws.com/dashboards:sales
+image: 123456789012.dkr.ecr.eu-west-1.amazonaws.com/dashboards@sha256:e1ae...4c51
 port: 8501                       # the port the container already listens on
 data:
   - s3://my-bucket/sales/        # the only S3 it can read
@@ -75,9 +75,10 @@ One small FastAPI app. The `Host` header decides which part of it answers:
   dashboard's pages make to another.
 - **Each dashboard reads only its own data.** In AWS it runs with an IAM role of its own
   that can read its declared S3 locations and nothing else.
-- **The deployment decides what is allowed at all.** Two allowlists, set at deploy time,
-  say which buckets any dashboard may read and which registries images may come from.
-  Nobody can register a dashboard outside them.
+- **The deployment decides what is allowed at all.** Set at deploy time: which buckets
+  any dashboard may read, which registries images may come from, and whether images must
+  be named by digest (in AWS they must, by default). Nobody can register a dashboard
+  outside that.
 
 ## Documentation
 

@@ -145,6 +145,43 @@ def test_bucket_and_registry_problems_are_reported_together():
     assert [f.split(":")[0] for f in found] == ["data", "data", "image"]
 
 
+DIGEST = "sha256:" + "0123456789abcdef" * 4
+
+
+@pytest.mark.parametrize(
+    "image, pinned",
+    [
+        (f"{ECR}@{DIGEST}", True),
+        (f"{ECR}:sales-abc123@{DIGEST}", True),  # a tag for people, the digest for the runner
+        (f"{ECR}:sales-abc123", False),
+        (f"{ECR}:latest", False),
+        (ECR, False),
+        (f"{ECR}@sha256:abc123", False),  # not a whole digest
+        (f"{ECR}@{DIGEST.upper()}", False),
+        (f"{ECR}@md5:{'0' * 32}", False),
+        (f"{ECR}:sha256-{'0' * 64}", False),  # a tag that only looks like one
+        (f"{ECR}@{DIGEST}-extra", False),
+    ],
+)
+def test_images_must_be_named_by_digest_where_that_is_required(image, pinned):
+    policy = Policy(require_digest=True)
+    if pinned:
+        assert parse_dashboard(dashboard_yaml(image=image), policy).image == image
+    else:
+        found = errors(dashboard_yaml(image=image), policy)
+        assert "only runs images named by digest" in found[0] and "@sha256:" in found[0]
+    assert parse_dashboard(dashboard_yaml(image=image), Policy()).image == image  # not required
+
+
+def test_a_digest_does_not_excuse_the_registry_allowlist():
+    policy = Policy(image_registries=(ECR,), require_digest=True)
+    assert parse_dashboard(dashboard_yaml(image=f"{ECR}@{DIGEST}"), policy)
+    found = errors(dashboard_yaml(image=f"evil.example/miner@{DIGEST}"), policy)
+    assert len(found) == 1 and "registry" in found[0]
+    both = errors(dashboard_yaml(image="evil.example/miner:latest"), policy)
+    assert len(both) == 2  # wrong registry, and not pinned
+
+
 def test_an_allowlist_setting_of_nothing_or_a_star_means_anything():
     assert Policy.allowlist("") is None and Policy.allowlist(" * ") is None
     assert Policy.allowlist("a, b ,,c") == ("a", "b", "c")

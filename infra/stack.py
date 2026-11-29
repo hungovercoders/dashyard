@@ -42,6 +42,7 @@ class DashyardStack(Stack):
         oidc_client_id: str | None,
         data_buckets: str | None,
         image_registries: str | None = None,
+        require_digests: str | None = None,
         oidc_groups_claim: str | None = None,
         admin_groups: str | None = None,
         **kwargs,
@@ -78,6 +79,8 @@ class DashyardStack(Stack):
             )
         if missing:
             raise StackConfigError("\n".join(["these are required:", *missing]))
+        if require_digests not in (None, "true", "false"):
+            raise StackConfigError("require_digests: say true or false (the default is true)")
         any_bucket = "*" in buckets
         for bucket in buckets:
             if bucket != "*" and not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", bucket):
@@ -230,6 +233,8 @@ class DashyardStack(Stack):
                     "DASHYARD_OIDC_GROUPS_CLAIM": oidc_groups_claim or "groups",
                     "DASHYARD_ADMIN_GROUPS": admin_groups or "admins",
                     "DASHYARD_DATA_BUCKETS": "*" if any_bucket else ",".join(buckets),
+                    # Images are named by digest unless that was switched off at deploy time.
+                    "DASHYARD_REQUIRE_DIGESTS": "false" if require_digests == "false" else "true",
                     # Images come from this stack's repository, plus whatever else was
                     # named at deploy time (nothing, unless you say so).
                     "DASHYARD_IMAGE_REGISTRIES": ",".join(

@@ -18,6 +18,7 @@ NAME = r"^[a-z]([a-z0-9-]{0,38}[a-z0-9])?$"
 NAME_RE = re.compile(NAME)
 # Hosts dashyard keeps for itself, now or later. A dashboard may not take them.
 RESERVED_NAMES = frozenset({"login", "auth", "admin", "www", "api"})
+DIGEST_RE = re.compile(r"@sha256:[0-9a-f]{64}$")
 BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
 # Characters S3 documents as safe in keys. Notably no "*", "?" or "$": a data location ends
 # up in an IAM policy, where those would mean something.
@@ -188,6 +189,9 @@ class Policy:
     state_bucket: str | None = None  # dashyard's own bucket: never a dashboard's data
     data_buckets: tuple[str, ...] | None = None
     image_registries: tuple[str, ...] | None = None
+    # Every image must be named by digest (...@sha256:<64 hex>), so what runs cannot change
+    # without the definition changing.
+    require_digest: bool = False
 
     @staticmethod
     def allowlist(setting: str) -> tuple[str, ...] | None:
@@ -231,6 +235,12 @@ def policy_problems(spec: "DashboardSpec", policy: Policy) -> list[str]:
         problems.append(
             f"image: '{spec.image}' is not from a registry this dashyard runs images from. "
             f"Allowed: {', '.join(policy.image_registries)}"
+        )
+    if policy.require_digest and not DIGEST_RE.search(spec.image):
+        problems.append(
+            f"image: '{spec.image}' is named by tag, and a tag can be moved to different code "
+            "later. This dashyard only runs images named by digest: "
+            "<repository>@sha256:<64 hex digits> (docker push prints it)"
         )
     return problems
 

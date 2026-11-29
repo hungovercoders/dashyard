@@ -42,6 +42,9 @@ Optional:
 - `-c image_registries=public.ecr.aws/my-org/,grafana/`: more places images may come
   from. Without it, only the stack's own ECR repository. See
   [what a deployment allows](dashboard-contract.md#what-a-deployment-allows).
+- `-c require_digests=false`: accept images named by tag. By default the stack only runs
+  images named by digest (`...@sha256:...`), so what runs cannot change unless the
+  definition does.
 - `-c oidc_groups_claim=...` (default `groups`) and `-c admin_groups=a,b` (default
   `admins`).
 
@@ -104,7 +107,7 @@ and under an entry of `image_registries`.
 ## Check a real deployment
 
 ```sh
-task push-example                       # the example image, into the stack's ECR
+task push-example                       # the example image, into the stack's ECR; prints its digest
 export DASHYARD_TOKEN=...               # an ID token of someone in the admin groups
 task verify-aws -- --data s3://your-bucket/some/folder/
 ```
@@ -112,7 +115,7 @@ task verify-aws -- --data s3://your-bucket/some/folder/
 It registers a throwaway dashboard, starts it, and checks from the outside: that
 dashboard tasks accept connections from one security group only; that IAM itself says
 the dashboard's role can read its location and cannot read elsewhere, write, or touch
-dashyard's bucket; that a bucket or image outside the allowlists is refused; that the task runs with that role and no keys in its environment;
+dashyard's bucket; that a bucket or image outside the allowlists, or an image named by tag, is refused; that the task runs with that role and no keys in its environment;
 that nothing is served without signing in; and that removing the dashboard removes its
 role. It prints each check and exits non-zero if any fails.
 
@@ -168,7 +171,8 @@ jobs:
 ```
 
 The action builds the image from the repository, pushes it tagged with the commit, and
-runs `dashyard deploy dashboard.yaml --image <that image>`. Saving a changed definition
+runs `dashyard deploy dashboard.yaml --image <repository>@sha256:<digest of that push>`.
+The `image:` line in your `dashboard.yaml` is replaced, so it can stay a placeholder. Saving a changed definition
 stops the running container, so the next visit gets the new image.
 
 **Names can change hands, ids cannot.** The allowlist names repositories, but a name
@@ -188,8 +192,12 @@ sales:
 From a laptop, the same command works with an ID token:
 
 ```sh
-DASHYARD_TOKEN=... uv run dashyard deploy dashboard.yaml --url https://admin.dash.example.com
+DASHYARD_TOKEN=... uv run dashyard deploy dashboard.yaml --url https://admin.dash.example.com \
+  --image 123456789012.dkr.ecr.eu-west-1.amazonaws.com/dashboards@sha256:...
 ```
+
+`docker push` prints the digest, and so does
+`docker inspect --format '{{index .RepoDigests 0}}' <image>` after a push.
 
 ## Cost and clean-up
 

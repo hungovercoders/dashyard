@@ -296,3 +296,48 @@ def test_a_dashboard_registered_before_the_allowlists_narrowed_does_not_start(
     api = TestClient(stricter, base_url=f"http://admin.{DOMAIN}", headers=dict(admin.headers))
     error = api.get("/api/dashboards/sales").json()["error"]
     assert "no longer allowed here" in error and "'anything'" in error and "old.example" in error
+
+
+def test_where_digests_are_required_a_tag_is_refused_and_the_digest_is_what_runs(
+    settings, storage, runner, provider, github
+):
+    app = create_app(dataclasses.replace(settings, require_digests=True), runner)
+    api = TestClient(app, base_url=f"http://admin.{DOMAIN}", follow_redirects=False)
+    api.headers["Authorization"] = f"Bearer {provider.id_token(groups=['admins'])}"
+    digest = "sha256:" + "ab" * 32
+
+    by_tag = register(api, dashboard_yaml("sales", image="repo/sales:latest"))  # even an admin
+    assert by_tag.status_code == 422 and "named by digest" in by_tag.json()["errors"][0]
+    api.put("/api/deployers", content="sales:\n  - repository: my-org/sales\n")
+    token = github.id_token(
+        aud=f"http://admin.{DOMAIN}",
+        repository="my-org/sales",
+        ref="refs/heads/main",
+        repository_id="1",
+    )
+    ci = TestClient(
+        app, base_url=f"http://admin.{DOMAIN}", headers={"Authorization": f"Bearer {token}"}
+    )
+    assert register(ci, dashboard_yaml("sales", image="repo/sales:abc123")).status_code == 422
+    assert register(ci, dashboard_yaml("sales", image=f"repo/sales@{digest}")).status_code == 201
+
+    api.post("/api/dashboards/sales/start")
+    assert runner.started[0]["job"].image == f"repo/sales@{digest}"  # passed on exactly
+    ui = TestClient(app, base_url=f"http://admin.{DOMAIN}", headers=dict(api.headers))
+    assert "named by digest" in ui.get("/register").text
+
+
+def test_a_dashboard_registered_by_tag_stops_starting_once_digests_are_required(
+    settings, storage, runner, admin, on
+):
+    register(admin, dashboard_yaml("sales", image="repo/sales:latest"))
+    strict = create_app(dataclasses.replace(settings, require_digests=True), runner)
+    sales = TestClient(
+        strict,
+        base_url=f"http://sales.{DOMAIN}",
+        cookies=on("sales").cookies,
+        follow_redirects=False,
+    )
+    assert sales.get("/", headers=HTML).status_code == 503 and runner.started == []
+    api = TestClient(strict, base_url=f"http://admin.{DOMAIN}", headers=dict(admin.headers))
+    assert "named by tag" in api.get("/api/dashboards/sales").json()["error"]

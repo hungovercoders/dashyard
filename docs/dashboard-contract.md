@@ -6,7 +6,7 @@ that file is the whole agreement between your container and dashyard.
 
 ```yaml
 name: sales                      # becomes the subdomain: sales.<apps domain>
-image: 123456789012.dkr.ecr.eu-west-1.amazonaws.com/dashboards:sales
+image: 123456789012.dkr.ecr.eu-west-1.amazonaws.com/dashboards@sha256:e1ae...4c51
 port: 8501                       # the port the container already listens on
 data:                            # S3 locations it may read; nothing else
   - s3://my-bucket/sales/
@@ -48,17 +48,26 @@ Valid sizes (enforced locally too, so what validates on a laptop runs in AWS):
 
 ## What a deployment allows
 
-Two allowlists are set where dashyard is deployed, not in `dashboard.yaml`, and apply to
-everyone: administrators and deploying repositories alike.
+Three settings are made where dashyard is deployed, not in `dashboard.yaml`, and apply
+to everyone: administrators and deploying repositories alike.
 
 | Setting | Limits | Example |
 | --- | --- | --- |
 | `DASHYARD_DATA_BUCKETS` | The buckets `data` may name. | `sales-data,shared-data` |
 | `DASHYARD_IMAGE_REGISTRIES` | Where `image` may come from. | `123456789012.dkr.ecr.eu-west-1.amazonaws.com/dashboards,grafana/` |
+| `DASHYARD_REQUIRE_DIGESTS` | `image` must be named by digest. | `true` |
 
-Both are comma-separated. Empty or `*` means no restriction, which is the default
-locally. The AWS stack always sets both: you must name the data buckets, and images
-default to the stack's own ECR repository only (see [deploying to AWS](deploy-aws.md)).
+The first two are comma-separated allowlists. Empty or `*` means no restriction, which
+is the default locally. The AWS stack always sets both: you must name the data buckets,
+and images default to the stack's own ECR repository only (see
+[deploying to AWS](deploy-aws.md)).
+
+With `DASHYARD_REQUIRE_DIGESTS=true`, an image must end in `@sha256:` and 64 hex digits:
+`.../dashboards@sha256:e1ae...4c51`, or `.../dashboards:sales-1.4@sha256:e1ae...4c51` if
+you want a tag in there for people to read. A tag alone is refused, because a tag can be
+pointed at different code later and a digest cannot: what was registered is exactly what
+runs, every time it starts. `docker push` prints the digest. It is off by default
+locally, where images built in place have no digest, and on by default in the AWS stack.
 
 An image is compared with each registry entry **as it is written**, up to a boundary: the
 entry `example.com/team` allows `example.com/team:v1`, `example.com/team@sha256:...` and
@@ -66,11 +75,11 @@ entry `example.com/team` allows `example.com/team:v1`, `example.com/team@sha256:
 allows everything under it. Docker's shorthand is not expanded: `grafana/` allows
 `grafana/grafana:11` and not `docker.io/grafana/grafana:11`.
 
-Both are checked when a dashboard is registered and again each time it starts, so
-narrowing a list stops dashboards that no longer fit (they show the reason on their admin
+All three are checked when a dashboard is registered and again each time it starts, so
+tightening one stops dashboards that no longer fit (they show the reason on their admin
 page). In AWS the bucket list is also built into the permissions boundary of every
-dashboard's role, so IAM enforces it whatever dashyard does. The registry list is
-enforced by dashyard alone.
+dashboard's role, so IAM enforces it whatever dashyard does. The registry list and the
+digest rule are enforced by dashyard alone.
 
 ## Validation
 
@@ -83,6 +92,7 @@ port: Input should be less than or equal to 65535
 data: 's3://bucket/sales' must end with '/': a location is a folder, so that 'sales/' does not also cover 'sales-private/'
 access.groups: List should have at least 1 item after validation, not 0
 data: the bucket 'payroll' is not one this dashyard lets dashboards read. Allowed: sales-data, shared-data
+image: 'nginx:latest' is named by tag, and a tag can be moved to different code later. This dashyard only runs images named by digest: <repository>@sha256:<64 hex digits> (docker push prints it)
 image: 'nginx:latest' is not from a registry this dashyard runs images from. Allowed: 123456789012.dkr.ecr.eu-west-1.amazonaws.com/dashboards
 env: DB_PASSWORD looks like a secret. dashyard v0 has no secrets management: env values are stored and shown as plain text
 colour: Extra inputs are not permitted

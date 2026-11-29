@@ -125,6 +125,16 @@ def test_the_allowlists_reach_dashyard_and_default_to_the_stacks_own_registry(te
     assert "Dashboards" in joined and "public.ecr.aws/my-org/,grafana/" in joined
 
 
+def test_digests_are_required_unless_switched_off_at_deploy_time(template):
+    assert _environment(template)["DASHYARD_REQUIRE_DIGESTS"] == "true"
+    off = Template.from_stack(
+        DashyardStack(cdk.App(), "dashyard", **{**CONFIG, "require_digests": "false"})
+    )
+    assert _environment(off)["DASHYARD_REQUIRE_DIGESTS"] == "false"
+    with pytest.raises(StackConfigError, match="true or false"):
+        DashyardStack(cdk.App(), "dashyard", **{**CONFIG, "require_digests": "no"})
+
+
 def test_any_bucket_or_registry_has_to_be_asked_for_by_name(template):
     wide = {**CONFIG, "data_buckets": "*", "image_registries": "*"}
     open_template = Template.from_stack(DashyardStack(cdk.App(), "dashyard", **wide))

@@ -179,6 +179,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         state_bucket=settings.bucket,
         data_buckets=contract.Policy.allowlist(settings.data_buckets),
         image_registries=contract.Policy.allowlist(settings.image_registries),
+        require_digest=settings.require_digests,
     )
     admin_groups = [g.strip() for g in settings.admin_groups.split(",") if g.strip()]
 
