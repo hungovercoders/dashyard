@@ -12,6 +12,8 @@
 </div>
 {% endif %}
 <form method="post" action="/register">
+  {% if editing %}<input type="hidden" name="editing" value="{{ editing }}">{% endif %}
+  {% if version %}<input type="hidden" name="version" value="{{ version }}">{% endif %}
   <div class="card"><textarea name="yaml" aria-label="dashboard.yaml" spellcheck="false" required>{{ yaml_text }}</textarea></div>
   <p class="actions" style="margin-top: 14px">
     <button>Save dashboard</button>

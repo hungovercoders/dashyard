@@ -36,7 +36,7 @@ from .auth import VIEWER_HEADER, Auth, AuthError, Viewer
 from .config import Settings
 from .contract import ContractError, DashboardSpec, Instance
 from .runner import TIMEOUT_EXIT_CODE, Job, Runner, make_runner
-from .storage import Storage
+from .storage import Conflict, Storage
 
 Name = Annotated[str, Path(pattern=contract.NAME)]
 
@@ -558,13 +558,26 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
             raise HTTPException(404, f"dashboard '{name}' not found")
         return spec
 
-    def register(text: str, by: str) -> DashboardSpec:
-        """Save a dashboard.yaml. A running container is stopped so the next start uses it."""
+    def register(text: str, by: str, version: str | None = None) -> DashboardSpec:
+        """Save a dashboard.yaml. A running container is stopped so the next start uses it.
+
+        ``version`` is given by someone who edited an existing definition (the admin form):
+        the save is refused with a ContractError if the definition was changed by anyone
+        else since they loaded it. A deploy gives none: it means "make it this"."""
         spec = contract.parse_dashboard(text, policy)
         if storage.get_dashboard_text(spec.name) != text:
             runner.prepare(job_for(spec))  # in AWS: its role, limited to its data locations
             existed = spec.name in known["names"]
-            storage.put_dashboard(spec.name, text)
+            try:
+                storage.put_dashboard(spec.name, text, version)
+            except Conflict:
+                raise ContractError(
+                    [
+                        f"'{spec.name}' was changed by someone else while you were editing "
+                        "it, so your version was not saved. Theirs is on its page; open "
+                        "Edit YAML again and make your change to that."
+                    ]
+                ) from None
             known["names"].add(spec.name)
             specs.pop(spec.name, None)
             audit(
@@ -969,42 +982,52 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
             )
         if entry.repository_id is not None:
             return  # matches() has already compared it
-        with pins_lock:
-            pins = storage.get_deployer_pins()
-            key = f"{name}/{entry.repository.lower()}"
-            pinned = pins.get(key)
-            if pinned is None and repository_id:
-                pins[key] = repository_id
-                storage.put_deployer_pins(pins)
-            elif pinned != repository_id or not repository_id:
-                raise HTTPException(
-                    403,
-                    f"a repository called {repository} deployed '{name}' before, but this is "
-                    "not the same repository (its GitHub id differs). If that is intended, "
-                    "an administrator can remove it under Deployers, save, and add it again.",
-                )
+        key = f"{name}/{entry.repository.lower()}"
 
-    pins_lock = threading.Lock()
+        def pin(pins: dict) -> dict | None:
+            # Runs again from the current pins if another deploy wrote them meanwhile, so
+            # two first deploys at the same moment cannot both win.
+            return {**pins, key: repository_id} if key not in pins and repository_id else None
 
-    def save_deployers(text: str, by: str) -> dict:
+        pinned = storage.update_deployer_pins(pin).get(key)
+        if pinned != repository_id or not repository_id:
+            raise HTTPException(
+                403,
+                f"a repository called {repository} deployed '{name}' before, but this is "
+                "not the same repository (its GitHub id differs). If that is intended, "
+                "an administrator can remove it under Deployers, save, and add it again.",
+            )
+
+    def save_deployers(text: str, by: str, version: str | None = None) -> dict:
         """Validate and save the allowlist. Pinned ids of entries no longer listed are
-        forgotten, which is also how an administrator resets one."""
+        forgotten, which is also how an administrator resets one. With ``version`` (the
+        admin form) the save is refused if someone else saved the list in the meantime."""
         parsed = contract.parse_deployers(text)
         listed = {
             f"{name}/{d.repository.lower()}" for name, entries in parsed.items() for d in entries
         }
-        with pins_lock:
-            pins = storage.get_deployer_pins()
-            kept = {k: v for k, v in pins.items() if k in listed}
-            storage.put_deployers(text)
-            audit(
-                "deployers.changed",
-                None,
-                by,
-                allowed={n: [d.repository for d in e] for n, e in parsed.items()},
+        try:
+            storage.put_deployers(text, version)
+        except Conflict:
+            raise ContractError(
+                [
+                    "the list was changed by someone else while you were editing it, so "
+                    "your version was not saved. Reload this page and make your change again."
+                ]
+            ) from None
+        audit(
+            "deployers.changed",
+            None,
+            by,
+            allowed={n: [d.repository for d in e] for n, e in parsed.items()},
+        )
+        storage.update_deployer_pins(
+            lambda pins: (
+                {k: v for k, v in pins.items() if k in listed}
+                if any(k not in listed for k in pins)
+                else None
             )
-            if kept != pins:
-                storage.put_deployer_pins(kept)
+        )
         return parsed
 
     @admin.get("/api/deployers")
@@ -1083,38 +1106,51 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
 
     @admin.get("/register", response_class=HTMLResponse)
     def ui_register_form(request: Request, dashboard: str | None = None):
-        text = storage.get_dashboard_text(dashboard) if dashboard else None
+        text, version = storage.read_dashboard(dashboard) if dashboard else (None, None)
         return page(
             request,
             "register.html",
             yaml_text=text or STARTER_YAML,
             editing=dashboard if text else None,
+            version=version,
             policy=policy,
         )
 
     @admin.post("/register", response_class=HTMLResponse)
     def ui_register(request: Request, body: Annotated[bytes, Body()]):
-        text = form_field(body, "yaml")
+        text, editing = form_field(body, "yaml"), form_field(body, "editing") or None
+        version = form_field(body, "version") or None
         try:
-            spec = register(text, name_of(request.state.viewer))
+            # The version only speaks for the dashboard that was opened for editing.
+            named = contract.parse_dashboard(text, policy).name
+            spec = register(
+                text, name_of(request.state.viewer), version if named == editing else None
+            )
         except ContractError as e:
             return page(
-                request, "register.html", 422, yaml_text=text, errors=e.errors, policy=policy
-            )
+                request, "register.html", 422, yaml_text=text, errors=e.errors, policy=policy,
+                editing=editing, version=version,
+            )  # fmt: skip
         return RedirectResponse(f"/dashboards/{spec.name}", status_code=303)
 
     @admin.get("/deployers", response_class=HTMLResponse)
     def ui_deployers(request: Request):
-        return page(request, "deployers.html", yaml_text=storage.get_deployers_text())
+        text, version = storage.read_deployers()
+        return page(request, "deployers.html", yaml_text=text, version=version)
 
     @admin.post("/deployers", response_class=HTMLResponse)
     def ui_save_deployers(request: Request, body: Annotated[bytes, Body()]):
-        text = form_field(body, "yaml")
+        text, version = form_field(body, "yaml"), form_field(body, "version") or None
         try:
-            save_deployers(text, name_of(request.state.viewer))
+            save_deployers(text, name_of(request.state.viewer), version)
         except ContractError as e:
-            return page(request, "deployers.html", 422, yaml_text=text, errors=e.errors)
-        return page(request, "deployers.html", yaml_text=text, saved=True)
+            return page(
+                request, "deployers.html", 422, yaml_text=text, errors=e.errors, version=version
+            )
+        return page(
+            request, "deployers.html", yaml_text=text, saved=True,
+            version=storage.read_deployers()[1],
+        )  # fmt: skip
 
     def detail(request: Request, name: str, inst: Instance | None, template: str):
         spec = get_spec(name)

@@ -174,7 +174,9 @@ For Streamlit that is `--server.enableCORS false --server.enableXsrfProtection f
   being idle, and restarts it after a failure (waiting a minute between attempts).
   Stopping it from the admin UI holds it stopped until someone starts or opens it.
 - **Changes.** Saving a changed `dashboard.yaml` stops the running container; the next
-  start uses the new definition.
+  start uses the new definition. If two people edit the same dashboard in the admin UI
+  at once, the second save is refused and says so, rather than overwriting the first. A
+  deploy (the API, the CLI, the GitHub Action) always wins: it means "make it this".
 
 ## Not in the contract yet
 
