@@ -135,3 +135,8 @@ roles and policies, the ECS calls and Cognito sign-in tokens, and stops where a
 dashboard's container would start. `task verify-aws` exists to check a real deployment.
 The GitHub Action has not yet run on GitHub. See
 [deploying to AWS](docs/deploy-aws.md#status).
+
+## Licence
+
+[Apache-2.0](LICENSE). You may use, change and redistribute dashyard, including
+commercially; see the licence for the terms. [NOTICE](NOTICE) lists what it bundles.
