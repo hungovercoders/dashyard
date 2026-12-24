@@ -99,8 +99,12 @@ class FakeRunner:
         self.fail_start: str | None = None
         self.output: dict[str, list[str]] = {}  # handle -> the lines its container wrote
         self.fail_logs: str | None = None
+        self.missing_secrets: set[str] = set()
 
     def prepare(self, job):
+        for variable, ref in job.secrets:
+            if ref.split(":")[0] in self.missing_secrets:
+                raise ValueError(f"secrets.{variable}: the secret '{ref}' does not exist")
         self.prepared.append(job)
 
     def forget(self, name):

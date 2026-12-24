@@ -17,7 +17,7 @@ from typing import Protocol
 import boto3
 
 from .config import Settings
-from .contract import split_s3_uri
+from .contract import split_s3_uri, split_secret
 
 TIMEOUT_EXIT_CODE = 124
 TIMEOUT_LABEL = "dashyard.timeout_seconds"
@@ -34,6 +34,8 @@ class Job:
     memory: int
     timeout_seconds: int | None = None  # hard limit on one start; None = runs until stopped
     data: tuple[str, ...] = ()  # the S3 locations it may read
+    # (environment variable, secret reference): from Secrets Manager, as named in dashboard.yaml
+    secrets: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass
@@ -86,8 +88,36 @@ class DockerRunner:
     def __init__(self, settings: Settings):
         self.settings = settings
 
+    def _secrets_manager(self):
+        return boto3.client(
+            "secretsmanager",
+            endpoint_url=self.settings.s3_endpoint_url,
+            aws_access_key_id=self.settings.s3_access_key,
+            aws_secret_access_key=self.settings.s3_secret_key,
+            region_name=self.settings.region,
+            verify=self.settings.s3_ca_bundle or None,
+        )
+
     def prepare(self, job: Job) -> None:
-        pass  # the emulator has no IAM: nothing to set up, and nothing is enforced
+        # The emulator has no IAM: there is no role to set up, and nothing is enforced.
+        if job.secrets:  # but a secret that is not there is said now
+            find_secrets(self._secrets_manager(), job)
+
+    def _secret_values(self, job: Job) -> dict[str, str]:
+        """Locally there is no ECS to hand the container its secrets, so dashyard reads
+        them from the emulator and passes them on like any other setting. A stand-in: in
+        AWS their values never pass through dashyard."""
+        if not job.secrets:
+            return {}
+        client, out = self._secrets_manager(), {}
+        for variable, ref in job.secrets:
+            name, key = split_secret(ref)
+            try:
+                value = client.get_secret_value(SecretId=name)["SecretString"]
+                out[variable] = json.loads(value)[key] if key else value
+            except (client.exceptions.ClientError, KeyError, ValueError, TypeError) as e:
+                raise RuntimeError(f"the secret for {variable} could not be read: {e}") from e
+        return out
 
     def forget(self, name: str) -> None:
         pass
@@ -126,6 +156,7 @@ class DockerRunner:
                 "AWS_ENDPOINT_URL": f"https://127.0.0.1:{self.EMULATOR_PORT}",
                 "AWS_ACCESS_KEY_ID": self.settings.s3_access_key,
                 "AWS_SECRET_ACCESS_KEY": self.settings.s3_secret_key,
+                **self._secret_values(job),
             }
             # As arguments, never through this process's own environment: a dashboard's
             # env must not be able to change how the docker command itself behaves (PATH,
@@ -213,6 +244,30 @@ def _docker_time(value: str) -> datetime | None:
     return datetime.fromisoformat(f"{head}.{(fraction + '000000')[:6]}+00:00")
 
 
+def find_secrets(client, job: Job) -> dict[str, tuple[str, str | None]]:
+    """Where each of a job's secrets is: variable -> (the secret's full ARN, JSON key).
+
+    Looks each one up by name without reading it. Raises ValueError, in words for whoever
+    registered the dashboard, if one is not there."""
+    located = {}
+    for variable, ref in job.secrets:
+        name, key = split_secret(ref)
+        try:
+            located[variable] = (client.describe_secret(SecretId=name)["ARN"], key)
+        except client.exceptions.ClientError as e:
+            code = e.response["Error"]["Code"]
+            what = (
+                "does not exist"
+                if code == "ResourceNotFoundException"
+                else f"cannot be found ({code})"
+            )
+            raise ValueError(
+                f"secrets.{variable}: the secret '{name}' {what} in Secrets Manager. "
+                "Create it there first; dashyard only ever holds its name"
+            ) from e
+    return located
+
+
 def data_policy(data: tuple[str, ...]) -> dict | None:
     """The IAM policy that lets a dashboard read exactly its data locations.
 
@@ -255,17 +310,19 @@ class FargateRunner:
     ROLE_PATH = "/dashyard/"
     POLICY_NAME = "data"
 
-    def __init__(self, settings: Settings, ecs=None, iam=None, cloudwatch=None):
+    def __init__(self, settings: Settings, ecs=None, iam=None, cloudwatch=None, secrets=None):
         self.settings = settings
         self.ecs = ecs or boto3.client("ecs", region_name=settings.region)
         self.iam = iam or boto3.client("iam", region_name=settings.region)
         self.cloudwatch = cloudwatch or boto3.client("logs", region_name=settings.region)
+        self.secrets = secrets or boto3.client("secretsmanager", region_name=settings.region)
 
     def _role_name(self, name: str) -> str:
         return f"dashyard-{name}"
 
     def prepare(self, job: Job) -> str:
         """Create or update the dashboard's role. Returns its ARN."""
+        find_secrets(self.secrets, job)  # before anything is created: a missing one is said now
         role_name = self._role_name(job.name)
         trust = {
             "Version": "2012-10-17",
@@ -321,6 +378,14 @@ class FargateRunner:
         main = next(c for c in containers if c["name"] == "dashboard")
         main["image"] = job.image
         main["portMappings"] = [{"containerPort": job.port, "protocol": "tcp"}]
+        # Secrets are named, never read, by dashyard: ECS fetches each one itself (with the
+        # template's execution role) and puts it in the container's environment.
+        located = find_secrets(self.secrets, job)
+        if located:
+            main["secrets"] = [
+                {"name": variable, "valueFrom": f"{arn}:{key}::" if key else arn}
+                for variable, (arn, key) in located.items()
+            ]
         tags = [{"key": "dashyard:dashboard", "value": job.name}]
         task_def = self.ecs.register_task_definition(
             family=f"dashyard-{job.name}",

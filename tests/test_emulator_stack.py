@@ -24,6 +24,7 @@ import boto3
 import jwt
 import pytest
 from aws_cdk.assertions import Template
+from botocore.exceptions import ClientError
 from conftest import HTML, dashboard_yaml, register
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -151,6 +152,7 @@ def stack(emulator, certificate) -> dict:
         cognito_domain_prefix=name,
         data_buckets="sales-data,shared-data",
         github_repositories="my-org/sales-dashboard",
+        secrets_prefix="dashyard/",
     )
     yield {"name": name, **outputs}
     remove(name)
@@ -511,6 +513,85 @@ def test_starting_registers_a_task_definition_and_runs_a_task_as_ecs_requires(
     assert api.get(f"/api/dashboards/{name}/logs").status_code == 200  # nothing written: no error
     kinds = [e["event"] for e in api.get(f"/api/dashboards/{name}/audit").json()]
     assert {"dashboard.registered", "container.started", "container.stopped"} <= set(kinds)
+
+
+def test_a_dashboards_secrets_reach_ecs_by_name_and_only_ecs_may_read_them(
+    dashyard, people, environment, stack
+):
+    app, _ = dashyard
+    name = f"ops-{uuid.uuid4().hex[:6]}"
+    image = f"{environment['DASHYARD_IMAGE_REGISTRIES']}@{DIGEST}"
+    api = client(app, "admin", people["root"])
+    vault = boto3.client("secretsmanager")
+    wanted = {"DB_PASSWORD": f"dashyard/{name}/db:password", "API_TOKEN": f"dashyard/{name}/api"}
+    text = dashboard_yaml(name, image=image, data=["s3://sales-data/2026/"], secrets=wanted)
+
+    # Not there yet: said at registration, and nothing is made.
+    refused = register(api, text)
+    assert refused.status_code == 422 and "does not exist in Secrets Manager" in refused.text
+    with pytest.raises(ClientError):
+        boto3.client("iam").get_role(RoleName=f"dashyard-{name}")
+
+    db = vault.create_secret(Name=f"dashyard/{name}/db", SecretString='{"password": "hunter2"}')
+    token = vault.create_secret(Name=f"dashyard/{name}/api", SecretString="tok-123")
+    assert register(api, text).status_code == 201
+    someone_elses = dashboard_yaml(name, image=image, secrets={"X": "dashyard/other/db"})
+    assert "not one of this dashboard's own secrets" in register(api, someone_elses).text
+
+    # Started: the task definition names each secret by its full ARN, for ECS to fetch.
+    assert api.post(f"/api/dashboards/{name}/start").json()["status"] == "starting"
+    ecs = boto3.client("ecs")
+    handle = app.state.storage.get_instance(name).handle
+    task = ecs.describe_tasks(cluster=environment["DASHYARD_ECS_CLUSTER"], tasks=[handle])
+    definition = ecs.describe_task_definition(taskDefinition=task["tasks"][0]["taskDefinitionArn"])[
+        "taskDefinition"
+    ]
+    main = next(c for c in definition["containerDefinitions"] if c["name"] == "dashboard")
+    assert {s["name"]: s["valueFrom"] for s in main["secrets"]} == {
+        "DB_PASSWORD": f"{db['ARN']}:password::",
+        "API_TOKEN": token["ARN"],
+    }
+    everything = json.dumps([definition, task["tasks"][0]["overrides"]], default=str)
+    assert "hunter2" not in everything and "tok-123" not in everything  # names, never values
+    stored = app.state.storage
+    for key in (f"dashboards/{name}/dashboard.yaml", f"dashboards/{name}/instance.json"):
+        assert "hunter2" not in (stored._get(key) or "")
+
+    # And IAM's own answer on who may read them.
+    iam = boto3.client("iam")
+
+    def may(role_arn: str, action: str, resource: str) -> bool:
+        found = iam.simulate_principal_policy(
+            PolicySourceArn=role_arn, ActionNames=[action], ResourceArns=[resource]
+        )
+        return found["EvaluationResults"][0]["EvalDecision"] == "allowed"
+
+    elsewhere = db["ARN"].replace(f"secret:dashyard/{name}/db", "secret:prod/payroll")
+    read, look = "secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"
+    execution = definition["executionRoleArn"]
+    assert may(execution, read, db["ARN"]) and not may(execution, read, elsewhere)
+    dashyards_own = boto3.client("ecs").describe_task_definition(
+        taskDefinition=_dashyard_task_definition(stack["name"])
+    )["taskDefinition"]["taskRoleArn"]
+    assert may(dashyards_own, look, db["ARN"]) and not may(dashyards_own, look, elsewhere)
+    assert not may(dashyards_own, read, db["ARN"])  # dashyard itself never reads one
+    the_dashboards = iam.get_role(RoleName=f"dashyard-{name}")["Role"]["Arn"]
+    assert not may(the_dashboards, read, db["ARN"])  # nor the container, by API: only its env
+
+    api.post(f"/api/dashboards/{name}/stop")
+    assert api.delete(f"/api/dashboards/{name}").status_code in (200, 204)
+    for made in (db, token):
+        vault.delete_secret(SecretId=made["ARN"], ForceDeleteWithoutRecovery=True)
+
+
+def _dashyard_task_definition(stack_name: str) -> str:
+    resources = boto3.client("cloudformation").describe_stack_resources(StackName=stack_name)
+    return next(
+        r["PhysicalResourceId"]
+        for r in resources["StackResources"]
+        if r["ResourceType"] == "AWS::ECS::TaskDefinition"
+        and "Dashboard" not in r["LogicalResourceId"]
+    )
 
 
 def test_removing_the_dashboard_removes_its_role(sales):

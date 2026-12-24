@@ -4,6 +4,7 @@ template the stack produces, and the Fargate runner against stand-ins for ECS an
 None of this proves a real deployment works. `task verify-aws` does that, against one.
 """
 
+import dataclasses
 import json
 import sys
 from pathlib import Path
@@ -78,7 +79,9 @@ def test_the_stack_has_what_dashyard_needs(template):
         if name in ("account_id", "ecs_cluster", "task_template", "subnets",
                     "dashboard_security_group", "dashboard_boundary_arn"):  # fmt: skip
             assert f"DASHYARD_{name.upper()}" in environment
-    assert not any("SECRET" in name for name in environment)  # no secrets in the template
+    assert not any(
+        "SECRET" in n for n in environment if n != "DASHYARD_SECRETS_PREFIX"
+    )  # no secrets in the template
 
 
 def test_the_audit_log_is_kept_a_year(template):
@@ -623,7 +626,7 @@ def test_cognito_takes_the_place_of_a_provider_of_your_own(with_cognito):
     assert "Users" in json.dumps(environment["DASHYARD_OIDC_ISSUER"])  # the pool's own issuer
     assert "Users" in json.dumps(environment["DASHYARD_OIDC_CLIENT_ID"])
     assert environment["DASHYARD_OIDC_GROUPS_CLAIM"] == "cognito:groups"
-    assert not any("SECRET" in name for name in environment)
+    assert not any("SECRET" in n for n in environment if n != "DASHYARD_SECRETS_PREFIX")
     for output in ("UserPoolId", "UserPoolClientId", "SignInPage"):
         assert output in with_cognito.find_outputs("*")
 
@@ -694,6 +697,102 @@ def test_one_dashyard_task_unless_more_are_asked_for(template):
     for bad in ("0", "two", "50"):
         with pytest.raises(StackConfigError, match="1 to 4"):
             _stack(dashyard_instances=bad)
+
+
+# --- optional: secrets for dashboards ---------------------------------------------------
+
+
+def _allowing(template: Template, action: str) -> list[dict]:
+    return [
+        {"policy": name, **s}
+        for name, p in template.find_resources("AWS::IAM::Policy").items()
+        for s in p["Properties"]["PolicyDocument"]["Statement"]
+        if action in ([s["Action"]] if isinstance(s["Action"], str) else s["Action"])
+    ]
+
+
+def test_without_asking_nothing_may_touch_secrets_manager(template):
+    assert "secretsmanager" not in json.dumps(template.to_json())
+    assert _environment(template)["DASHYARD_SECRETS_PREFIX"] == ""
+
+
+def test_with_a_prefix_ecs_may_read_and_dashyard_may_only_look_up_secrets_under_it():
+    template = _stack(secrets_prefix="dashyard/")
+    assert _environment(template)["DASHYARD_SECRETS_PREFIX"] == "dashyard/"
+    (read,) = _allowing(template, "secretsmanager:GetSecretValue")
+    (look,) = _allowing(template, "secretsmanager:DescribeSecret")
+    assert read["policy"].startswith("DashboardExecutionRole")  # ECS, for the container
+    assert not look["policy"].startswith("DashboardExecutionRole")  # dashyard itself
+    assert look["Action"] == "secretsmanager:DescribeSecret"  # and nothing more
+    for statement in (read, look):
+        assert json.dumps(statement["Resource"]).endswith(':secret:dashyard/*"]]}')
+    # Nothing in the boundary: a dashboard's own role still cannot call Secrets Manager.
+    boundary = template.find_resources("AWS::IAM::ManagedPolicy")
+    assert "secretsmanager" not in json.dumps(boundary)
+
+
+def test_private_dashboards_with_secrets_get_an_endpoint_to_fetch_them_through():
+    def endpoints(**config) -> str:
+        found = _stack(private_dashboards="true", **config).find_resources("AWS::EC2::VPCEndpoint")
+        return json.dumps([e["Properties"]["ServiceName"] for e in found.values()])
+
+    assert "secretsmanager" in endpoints(secrets_prefix="dashyard/")
+    assert "secretsmanager" not in endpoints()
+
+
+@pytest.mark.parametrize("bad", ["dashyard", "/", "a/b/", "*/", "dash yard/", ""])
+def test_a_secrets_prefix_must_be_one_name_and_a_slash(bad):
+    with pytest.raises(StackConfigError, match="secrets_prefix"):
+        _stack(secrets_prefix=bad)
+
+
+def test_fargate_names_secrets_by_arn_and_never_reads_them():
+    settings = Settings(account_id="123456789012")
+
+    class FakeSecrets:
+        exceptions = type("E", (), {"ClientError": ClientError})
+        calls: list = []
+
+        def describe_secret(self, SecretId):  # noqa: N803
+            self.calls.append(("describe_secret", SecretId))
+            if SecretId == "dashyard/sales/gone":
+                raise ClientError(
+                    {"Error": {"Code": "ResourceNotFoundException"}}, "DescribeSecret"
+                )
+            return {
+                "ARN": f"arn:aws:secretsmanager:eu-west-2:123456789012:secret:{SecretId}-AbCdEf"
+            }
+
+    ecs, secrets = FakeEcs(), FakeSecrets()
+    runner = FargateRunner(settings, ecs=ecs, iam=FakeIam(), cloudwatch=FakeLogs(), secrets=secrets)
+    job = dataclasses.replace(
+        JOB,
+        secrets=(
+            ("DB_PASSWORD", "dashyard/sales/db:password"),
+            ("API_TOKEN", "dashyard/sales/api"),
+        ),
+    )
+    runner.start(job, "abc123", {"DASHYARD_NAME": "sales"})
+    registered = ecs.registered[-1]
+    main = next(c for c in registered["containerDefinitions"] if c["name"] == "dashboard")
+    arn = "arn:aws:secretsmanager:eu-west-2:123456789012:secret:dashyard/sales/"
+    assert main["secrets"] == [
+        {"name": "DB_PASSWORD", "valueFrom": f"{arn}db-AbCdEf:password::"},
+        {"name": "API_TOKEN", "valueFrom": f"{arn}api-AbCdEf"},
+    ]
+    assert {c[0] for c in secrets.calls} == {"describe_secret"}  # looked up, not read
+    passed = json.dumps(ecs.ran[-1]["overrides"])
+    assert "DB_PASSWORD" not in passed and "API_TOKEN" not in passed  # not as plain settings
+    # No secrets: the key is left out altogether.
+    runner.start(JOB, "abc124", {})
+    main = next(c for c in ecs.registered[-1]["containerDefinitions"] if c["name"] == "dashboard")
+    assert "secrets" not in main
+    # One that is not there is said before anything is created.
+    missing = dataclasses.replace(JOB, secrets=(("X", "dashyard/sales/gone"),))
+    made = len(runner.iam.roles) if hasattr(runner.iam, "roles") else None
+    with pytest.raises(ValueError, match="'dashyard/sales/gone' does not exist in Secrets Manager"):
+        runner.prepare(missing)
+    assert made is None or len(runner.iam.roles) == made
 
 
 # --- optional: dashboards with no route to the internet ---------------------------------

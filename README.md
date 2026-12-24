@@ -107,8 +107,9 @@ uv run dashyard deploy dashboard.yaml [--url ...]           task verify-aws   ch
 
 v0 leaves these out on purpose:
 
-- **Secrets management.** `env` is for plain settings; values are stored and shown as
-  text. A dashboard that needs a password or API key has nowhere safe to get one.
+- **Secrets beyond naming them.** A dashboard can be given secrets from AWS Secrets
+  Manager by name ([how](docs/dashboard-contract.md#secrets)); dashyard does not create,
+  rotate or show them.
 - **Egress controls by default.** Out of the box, tasks run in public subnets with
   public addresses and open egress: nothing can connect in, but a container can call out
   anywhere. `-c private_dashboards=true` puts them in subnets with no route out; it is

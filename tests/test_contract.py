@@ -301,3 +301,66 @@ def test_keep_warm_mistakes_are_explained(window, problem):
 def test_an_unquoted_time_is_explained_rather_than_misread():
     text = "name: a\nimage: a:1\nport: 80\naccess: {groups: [g]}\nkeep_warm:\n  - from: 08:30\n    to: 18:00\n"
     assert 'write times in quotes, like "08:30"' in "\n".join(errors(text))
+
+
+# --- secrets: names of secrets in Secrets Manager, never values --------------------------
+
+WITH_SECRETS = Policy(secrets_prefix="dashyard/")
+
+
+def test_secrets_are_named_and_only_a_dashboards_own_may_be():
+    text = dashboard_yaml(
+        "sales",
+        secrets={"DB_PASSWORD": "dashyard/sales/db:password", "API_TOKEN": "dashyard/sales/api"},
+    )
+    spec = parse_dashboard(text, WITH_SECRETS)
+    assert spec.secrets == {
+        "DB_PASSWORD": "dashyard/sales/db:password",
+        "API_TOKEN": "dashyard/sales/api",
+    }
+    # A name that would be refused in env as looking like a secret is what secrets is for.
+    assert "looks like a secret" in errors(dashboard_yaml(env={"DB_PASSWORD": "x"}))[0]
+    assert "name it under 'secrets'" in errors(dashboard_yaml(env={"DB_PASSWORD": "x"}))[0]
+
+    for theirs in (
+        "dashyard/ops/db",
+        "dashyard/salesforce/db",
+        "dashyard/db",
+        "prod/sales/db",
+        "sales/db",
+    ):
+        with pytest.raises(ContractError) as refused:
+            parse_dashboard(dashboard_yaml("sales", secrets={"X": theirs}), WITH_SECRETS)
+        assert "not one of this dashboard's own secrets" in refused.value.errors[0], theirs
+        assert "'dashyard/sales/'" in refused.value.errors[0]
+
+
+def test_a_deployment_without_a_secrets_prefix_gives_no_secrets():
+    with pytest.raises(ContractError) as refused:
+        parse_dashboard(dashboard_yaml("sales", secrets={"X": "dashyard/sales/db"}), Policy())
+    assert "not set up to give dashboards secrets" in refused.value.errors[0]
+    parse_dashboard(dashboard_yaml("sales"), Policy())  # no secrets asked for: nothing to say
+
+
+@pytest.mark.parametrize(
+    "secrets, problem",
+    [
+        ({"X": "hunter2 is my password"}, "not the name of a secret"),
+        (
+            {"X": "arn:aws:secretsmanager:eu-west-2:123456789012:secret:other-AbCdEf"},
+            "not the name of a secret",
+        ),
+        ({"X": "dashyard/sales/db:a:b"}, "not the name of a secret"),
+        ({"X": ""}, "not the name of a secret"),
+        ({"AWS_SECRET_ACCESS_KEY": "dashyard/sales/k"}, "set by dashyard"),
+        ({"DASHYARD_NAME": "dashyard/sales/k"}, "set by dashyard"),
+        ({"not a name": "dashyard/sales/k"}, "not a valid environment variable name"),
+    ],
+)
+def test_a_secret_reference_is_a_name_to_look_up(secrets, problem):
+    assert problem in errors(dashboard_yaml("sales", secrets=secrets))[0]
+
+
+def test_a_variable_cannot_be_both_a_setting_and_a_secret():
+    text = dashboard_yaml("sales", env={"REGION": "EMEA"}, secrets={"REGION": "dashyard/sales/r"})
+    assert "set in both 'env' and 'secrets'" in errors(text)[0]

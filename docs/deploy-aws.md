@@ -87,6 +87,10 @@ Optional:
 - `-c cognito=true`, in place of `oidc_issuer` and `oidc_client_id`: the stack makes a
   Cognito user pool for dashyard. See
   [sign-in](sign-in.md#a-cognito-user-pool-of-dashyards-own).
+- `-c secrets_prefix=dashyard/`: let dashboards be given secrets from AWS Secrets Manager
+  named `dashyard/<dashboard name>/...`. Without it, none. ECS may then read secrets
+  under that prefix for a dashboard's container, and dashyard may look them up by name
+  but not read them. See [secrets](dashboard-contract.md#secrets).
 - `-c dashyard_instances=2`: run two dashyard tasks behind the load balancer (up to 4),
   so that dashboards stay reachable when one dies or is being replaced. See
   [more than one dashyard](#more-than-one-dashyard).

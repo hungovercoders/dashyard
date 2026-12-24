@@ -20,6 +20,8 @@ NAME = r"^[a-z]([a-z0-9-]{0,38}[a-z0-9])?$"
 NAME_RE = re.compile(NAME)
 # Hosts dashyard keeps for itself, now or later. A dashboard may not take them.
 RESERVED_NAMES = frozenset({"login", "auth", "admin", "www", "api"})
+# A Secrets Manager secret name, optionally followed by ":key" for one field of a JSON secret.
+SECRET_REF_RE = re.compile(r"^[A-Za-z0-9/_+=.@-]{1,400}(:[A-Za-z0-9_.-]{1,128})?$")
 DIGEST_RE = re.compile(r"@sha256:[0-9a-f]{64}$")
 BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
 # Characters S3 documents as safe in keys. Notably no "*", "?" or "$": a data location ends
@@ -114,6 +116,12 @@ class WarmWindow(_Strict):
         return DAYS[local.weekday()] in self.days and self.start <= f"{local:%H:%M}" < self.end
 
 
+def split_secret(ref: str) -> tuple[str, str | None]:
+    """``dashyard/sales/db:password`` -> ``("dashyard/sales/db", "password")``."""
+    name, _, key = ref.partition(":")
+    return name, key or None
+
+
 def split_s3_uri(uri: str) -> tuple[str, str]:
     """``s3://bucket/some/prefix/`` -> ``("bucket", "some/prefix/")``."""
     bucket, _, prefix = uri.removeprefix("s3://").partition("/")
@@ -142,6 +150,25 @@ class DashboardSpec(_Strict):
     # How long the container may take to become ready. Left out: the deployment's default.
     start_timeout_seconds: int | None = Field(default=None, ge=10, le=3600)
     env: dict[str, str] = Field(default_factory=dict)
+    # Environment variable -> the name of a secret in AWS Secrets Manager (optionally
+    # ":key" for one field of a JSON secret). Never a value: dashyard stores only the name.
+    secrets: dict[str, str] = Field(default_factory=dict, max_length=20)
+
+    @field_validator("secrets")
+    @classmethod
+    def _secrets(cls, v: dict[str, str]) -> dict[str, str]:
+        for name, ref in v.items():
+            if not ENV_NAME_RE.fullmatch(name):
+                raise ValueError(f"{name!r} is not a valid environment variable name")
+            if name.upper().startswith(RESERVED_ENV):
+                raise ValueError(f"{name} is set by dashyard and cannot be overridden")
+            if not SECRET_REF_RE.fullmatch(ref):
+                raise ValueError(
+                    f"{name}: {ref!r} is not the name of a secret, like dashyard/sales/db "
+                    "or dashyard/sales/db:password for one field of a JSON secret. It is "
+                    "a name to look up, never the secret itself"
+                )
+        return v
 
     @field_validator("name")
     @classmethod
@@ -193,14 +220,21 @@ class DashboardSpec(_Strict):
                 raise ValueError(f"{name} is set by dashyard and cannot be overridden")
             if any(word in upper for word in SECRET_WORDS):
                 raise ValueError(
-                    f"{name} looks like a secret. dashyard v0 has no secrets management: "
-                    "env values are stored and shown as plain text"
+                    f"{name} looks like a secret, and env values are stored and shown as "
+                    "plain text. Put it in Secrets Manager and name it under 'secrets' instead"
                 )
         return v
 
     def kept_up(self, moment: datetime) -> bool:
         """True if dashyard should have this running at ``moment`` without any visitor."""
         return self.always_on or any(window.covers(moment) for window in self.keep_warm)
+
+    @model_validator(mode="after")
+    def _one_source_each(self) -> "DashboardSpec":
+        both = sorted(set(self.env) & set(self.secrets))
+        if both:
+            raise ValueError(f"{', '.join(both)}: set in both 'env' and 'secrets'; choose one")
+        return self
 
     @model_validator(mode="after")
     def _size(self) -> "DashboardSpec":
@@ -257,6 +291,9 @@ class Policy:
     # Every image must be named by digest (...@sha256:<64 hex>), so what runs cannot change
     # without the definition changing.
     require_digest: bool = False
+    # Secrets a dashboard names must be its own: under "<prefix><dashboard name>/". None:
+    # this deployment gives dashboards no secrets at all.
+    secrets_prefix: str | None = None
 
     @staticmethod
     def allowlist(setting: str) -> tuple[str, ...] | None:
@@ -301,6 +338,19 @@ def policy_problems(spec: "DashboardSpec", policy: Policy) -> list[str]:
             f"image: '{spec.image}' is not from a registry this dashyard runs images from. "
             f"Allowed: {', '.join(policy.image_registries)}"
         )
+    if spec.secrets and not policy.secrets_prefix:
+        problems.append(
+            "secrets: this dashyard is not set up to give dashboards secrets "
+            "(it is deployed without a secrets prefix)"
+        )
+    elif spec.secrets:
+        own = f"{policy.secrets_prefix}{spec.name}/"
+        for name, ref in spec.secrets.items():
+            if not ref.startswith(own):
+                problems.append(
+                    f"secrets.{name}: '{split_secret(ref)[0]}' is not one of this dashboard's "
+                    f"own secrets. They are the ones whose names start with '{own}'"
+                )
     if policy.require_digest and not DIGEST_RE.search(spec.image):
         problems.append(
             f"image: '{spec.image}' is named by tag, and a tag can be moved to different code "
