@@ -150,9 +150,12 @@ The rules live in one place, `src/dashyard/contract.py`.
 - It does not set cookies for a parent domain. dashyard drops any `Set-Cookie` whose
   `Domain` is not the dashboard's own host.
 
-A framework that checks the request's origin itself may need telling it is behind a proxy.
-For Streamlit that is `--server.enableCORS false --server.enableXsrfProtection false`
-(dashyard does those checks), and `$HOME` must be writable.
+Frameworks that check a request's origin themselves normally need no special settings:
+the container sees the same `Host` the browser used, on WebSockets too, so its own checks
+pass. Streamlit runs with its CORS and XSRF protection left on (the example does, file
+uploads included); it only needs `$HOME` to be writable. If a framework compares against
+a fixed address of its own instead, tell it the dashboard's address or switch that check
+off; dashyard has already refused requests from other origins.
 
 ## Life cycle
 
