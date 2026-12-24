@@ -22,7 +22,7 @@ import hmac
 import secrets
 import ssl
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from urllib.parse import urlencode, urlsplit
 
 import httpx
@@ -49,13 +49,28 @@ class Viewer:
     sub: str
     email: str
     groups: tuple[str, ...]
+    # When the sign-in provider last said who this is and which groups they are in. Every
+    # token dashyard issues for them carries it, and none outlives it by more than the
+    # session length: what a person may see is never older than that.
+    since: float = field(default_factory=time.time)
 
     def may_view(self, groups: list[str]) -> bool:
         return bool(set(self.groups) & set(groups))
 
+    @property
+    def key(self) -> str:
+        """What identifies this person across sessions: their email, or failing that their
+        subject id at the provider."""
+        return (self.email or self.sub).strip().lower()
+
 
 def _viewer(claims: dict) -> Viewer:
-    return Viewer(str(claims.get("sub", "")), str(claims.get("email", "")), tuple(claims["groups"]))
+    return Viewer(
+        str(claims.get("sub", "")),
+        str(claims.get("email", "")),
+        tuple(claims["groups"]),
+        float(claims.get("since", claims.get("iat", 0))),
+    )
 
 
 def reach(url: str, issuer: str, endpoint: str) -> tuple[str, dict[str, str]]:
@@ -122,15 +137,15 @@ class Auth:
 
     # --- dashyard's own tokens ----------------------------------------------------------
 
-    def _sign(self, audience: str, seconds: float, viewer: Viewer, **claims) -> str:
-        now = int(time.time())
+    def _sign(self, audience: str, expires: float, viewer: Viewer, **claims) -> str:
         payload = {
             "aud": audience,
-            "iat": now,
-            "exp": now + int(seconds),
+            "iat": int(time.time()),
+            "exp": int(expires),
             "sub": viewer.sub,
             "email": viewer.email,
             "groups": list(viewer.groups),
+            "since": viewer.since,
             **claims,
         }
         return jwt.encode(payload, self._secret, algorithm="HS256")
@@ -146,17 +161,27 @@ class Auth:
 
     @property
     def session_seconds(self) -> int:
+        """How long the provider's word about a person is taken for."""
         return int(self.settings.session_hours * 3600)
 
+    def expires(self, viewer: Viewer) -> float:
+        """When everything issued for this sign-in stops being accepted."""
+        return viewer.since + self.session_seconds
+
+    def stale(self, viewer: Viewer) -> bool:
+        """True once a sign-in is past half its life: time to ask the provider again, while
+        that can still be done without the person noticing."""
+        return time.time() - viewer.since > self.session_seconds / 2
+
     def sso(self, viewer: Viewer) -> str:
-        return self._sign("dashyard-sso", self.session_seconds, viewer)
+        return self._sign("dashyard-sso", self.expires(viewer), viewer)
 
     def viewer_from_sso(self, token: str) -> Viewer:
         return _viewer(self._verify(token, "dashyard-sso"))
 
     def ticket(self, viewer: Viewer, app: str, state: str) -> str:
         """Lets one browser (the one holding ``state``) open a session on one dashboard."""
-        return self._sign(f"dashyard-ticket:{app}", 60, viewer, state=state)
+        return self._sign(f"dashyard-ticket:{app}", time.time() + 60, viewer, state=state)
 
     def redeem(self, ticket: str, app: str, state: str | None) -> Viewer:
         claims = self._verify(ticket, f"dashyard-ticket:{app}")
@@ -165,7 +190,7 @@ class Auth:
         return _viewer(claims)
 
     def session(self, viewer: Viewer, app: str) -> str:
-        return self._sign(f"dashyard-session:{app}", self.session_seconds, viewer)
+        return self._sign(f"dashyard-session:{app}", self.expires(viewer), viewer)
 
     def viewer_from_session(self, token: str, app: str) -> Viewer:
         """Only a session issued for this very dashboard verifies."""
@@ -227,7 +252,7 @@ class Auth:
         return Viewer("dev-user", self.settings.dev_email, groups)
 
     def dev_token(self) -> str:
-        return self._sign("dashyard-dev", 12 * 3600, self.dev_viewer())
+        return self._sign("dashyard-dev", time.time() + 12 * 3600, self.dev_viewer())
 
     # --- OpenID Connect -----------------------------------------------------------------
 
@@ -243,6 +268,10 @@ class Auth:
             str(claims.get("sub", "")),
             str(claims.get("email", "")),
             tuple(str(g) for g in groups),
+            # Now, by dashyard's own clock: the token has just been checked. Not the
+            # provider's "iat", which is in whole seconds and may run behind, so that
+            # signing in a moment after signing out would look like it came before.
+            time.time(),
         )
 
     def _provider_claims(self, token: str, nonce: str | None = None) -> dict:

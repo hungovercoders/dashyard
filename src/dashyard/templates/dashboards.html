@@ -27,4 +27,13 @@
     <code>task demo</code> for the example.</div>
   {% endif %}
 </div>
+<h2>Sign someone out everywhere</h2>
+<form method="post" action="/people/sign-out" class="actions">
+  <input type="email" name="email" placeholder="ann@example.com" required
+         style="font: inherit; padding: 7px 10px; border-radius: 7px; border: 1px solid var(--border); background: var(--surface); color: var(--text); min-width: 260px">
+  <button class="quiet">Sign out</button>
+  {% if signed_out %}<span class="sub" style="margin: 0">{{ signed_out }} is signed out of every dashboard.</span>{% endif %}
+</form>
+<p class="sub" style="margin-top: 8px">Ends their sessions on every dashboard, for a lost laptop.
+  They can sign in again; to remove access, take them out of the group at your sign-in provider.</p>
 {% endblock %}

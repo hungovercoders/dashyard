@@ -117,7 +117,10 @@ class Settings:
     admin_groups: str = field(default_factory=lambda: _env("DASHYARD_ADMIN_GROUPS", "admins"))
     # Signs dashyard's cookies. Unset = one is generated and kept in dashyard's bucket.
     session_secret: str = field(default_factory=lambda: _env("DASHYARD_SESSION_SECRET"))
-    session_hours: float = field(default_factory=lambda: float(_env("DASHYARD_SESSION_HOURS", "8")))
+    # How long the provider's word about a person (who they are, which groups they are in)
+    # is taken for. No session outlives it; past half of it, the next page a person opens
+    # asks the provider again, which they do not notice while still signed in there.
+    session_hours: float = field(default_factory=lambda: float(_env("DASHYARD_SESSION_HOURS", "1")))
     # The local dev stub: who everyone is signed in as when no provider is configured.
     dev_email: str = field(default_factory=lambda: _env("DASHYARD_DEV_EMAIL", "dev@localhost"))
     dev_groups: str = field(default_factory=lambda: _env("DASHYARD_DEV_GROUPS", "admins,analysts"))

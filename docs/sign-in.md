@@ -41,7 +41,7 @@ Then configure dashyard:
 | `DASHYARD_OIDC_GROUPS_CLAIM` | `groups` | The ID token claim listing groups (a list, or one string). Cognito: `cognito:groups`. |
 | `DASHYARD_OIDC_SCOPES` | `openid email profile` | Add what your provider needs to release groups. |
 | `DASHYARD_ADMIN_GROUPS` | `admins` | Comma-separated. Members may use the admin UI and API. |
-| `DASHYARD_SESSION_HOURS` | `8` | How long a session lasts. |
+| `DASHYARD_SESSION_HOURS` | `1` | How long the provider's word about a person is taken for. See [how long a session lasts](#how-long-a-session-lasts). |
 | `DASHYARD_SESSION_SECRET` | | Signs dashyard's tokens. Unset, one is generated and kept in dashyard's bucket. |
 
 dashyard reads the provider's discovery document, accepts only ID tokens signed with the
@@ -137,12 +137,45 @@ browser                sales.<domain>           login.<domain>            provid
 - If you are not in one of the dashboard's groups you are told so on the sign-in host,
   and never sent back with a ticket.
 - Groups are checked again on every request, against the dashboard's current
-  `access.groups`. Changing them shuts out people who are already signed in. (The groups
-  themselves are as of sign-in: leaving a group at the provider takes effect when the
-  session ends.)
+  `access.groups`. Changing them shuts out people who are already signed in.
 
-Signing out (`/_dashyard/logout` on any host) ends that host's session and the central
-one, and, if the provider publishes a sign-out address, the provider's own session too. Other dashboards you opened stay open until their sessions end.
+## How long a session lasts
+
+Everything dashyard issues for a person carries the moment the provider last said who they
+are and which groups they are in, and nothing is accepted more than
+`DASHYARD_SESSION_HOURS` (one hour by default) after that moment. A session opened late in
+a sign-in's life ends with that sign-in, not an hour later.
+
+So that people are not interrupted every hour: once a sign-in is past half its life, the
+next page the person opens goes round by the provider for a fresh one. While they are
+still signed in at the provider this is a few redirects they do not see, and they arrive
+where they were going. It is also when dashyard learns that their groups changed.
+
+What follows from that:
+
+- **Taking someone out of a group at the provider** shuts them out within the session
+  length, with nothing to do in dashyard: at the next page they open after the half-way
+  point, or when the session ends, whichever comes first.
+- **Requests a page makes by itself** (fetches, an open WebSocket) are not redirected;
+  they keep working until the session ends, and an open WebSocket is not cut even then.
+  A page left open and never reloaded for longer than the session length will start
+  getting 401s and needs a reload.
+
+**Signing out** (`/_dashyard/logout` on any host) ends the person's sessions on every
+dashboard and the admin UI, not only where they clicked, and, if the provider publishes a
+sign-out address, the provider's own session too.
+
+**An administrator can sign someone out everywhere**, for a lost laptop:
+
+```sh
+curl -X POST https://admin.<domain>/api/people/sign-out \
+  -H "Authorization: Bearer $DASHYARD_TOKEN" -H "Content-Type: application/json" \
+  -d '{"email": "ann@example.com"}'
+```
+
+or from the bottom of the admin UI's front page. It takes effect within 30 seconds on
+every dashyard process. It does not remove access: the person can sign in again if the
+provider lets them. To remove access, take them out of the group at the provider.
 
 ## What keeps dashboards apart
 
@@ -180,6 +213,7 @@ dashyard keeps an audit log in its own bucket, one small object per event under
 | `deploy.refused` | a GitHub repository tried to deploy a dashboard it is not allowed to |
 | `container.started`, `container.stopped`, `container.failed-to-start` | with who or what caused it: a visit, an administrator, the idle timeout, a failure |
 | `deployers.changed` | the Deployers list was saved (under `audit/_system/`) |
+| `sessions.ended` | someone signed out, or an administrator signed them out everywhere (under `audit/_system/`) |
 
 Each record says when, who (an email address, or `owner/repo at ref`) and which
 dashboard. Records never hold tokens, cookies or `env` values. A dashboard's recent

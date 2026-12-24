@@ -4,6 +4,7 @@ There is no database. This is the only module that touches dashyard's bucket, an
 touches a dashboard's data.
 """
 
+import hashlib
 import json
 import secrets
 
@@ -16,6 +17,11 @@ from .config import Settings
 # What S3 answers when a conditional write loses: the condition failed, or (for a create)
 # another write to the same key was in flight.
 CONFLICT_CODES = ("PreconditionFailed", "ConditionalRequestConflict", "412", "409")
+
+
+def _digest(person: str) -> str:
+    """People are filed under a digest of their email, not the email itself."""
+    return hashlib.sha256(person.encode()).hexdigest()
 
 
 class Conflict(Exception):
@@ -204,6 +210,19 @@ class Storage:
         ]
         recent = sorted(keys)[-limit:]
         return [json.loads(text) for key in reversed(recent) if (text := self._get(key))]
+
+    # "sign this person out everywhere": sessions that began before this moment are over
+
+    def put_ended(self, person: str, moment: float) -> None:
+        self._put(
+            f"system/ended/{_digest(person)}.json",
+            json.dumps({"before": moment}),
+            "application/json",
+        )
+
+    def get_ended(self, person: str) -> float:
+        text = self._get(f"system/ended/{_digest(person)}.json")
+        return float(json.loads(text)["before"]) if text else 0.0
 
     # instances
 

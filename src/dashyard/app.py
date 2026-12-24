@@ -61,6 +61,7 @@ SWEEP_SECONDS = 15  # how often idle dashboards are looked for
 ROUTE_CACHE_SECONDS = 15
 SPEC_CACHE_SECONDS = 5
 SPEC_CACHE_SIZE = 1024
+ENDED_CACHE_SECONDS = 30  # how long "sign this person out everywhere" takes to bite
 LOG_LINES = 200  # how much of a container's output the admin UI shows
 LOG_BYTES = 64 * 1024  # and how much of it is kept when the container stops
 RESTART_BACKOFF_SECONDS = 60  # before an always_on dashboard that failed is tried again
@@ -312,15 +313,42 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         spec = cached_spec(app_name)
         return spec.access.groups if spec else None
 
+    # "Sign this person out everywhere": the moment before which their sessions no longer
+    # count, kept in the bucket and remembered here for a short while, so that checking it
+    # on every request costs nothing and ending sessions takes effect within that while.
+    ended: dict[str, tuple[float, float]] = {}
+
+    def ended_before(person: str) -> float:
+        now = time.time()
+        known_ = ended.get(person)
+        if known_ and known_[0] > now:
+            return known_[1]
+        if len(ended) >= SPEC_CACHE_SIZE:
+            ended.clear()
+        moment = storage.get_ended(person)
+        ended[person] = (now + ENDED_CACHE_SECONDS, moment)
+        return moment
+
+    def end_sessions(person: str, by: str) -> None:
+        """Every session this person has, on every host, stops counting."""
+        moment = time.time()
+        storage.put_ended(person, moment)
+        ended[person] = (moment + ENDED_CACHE_SECONDS, moment)
+        audit("sessions.ended", None, by, person=person)
+
+    def still_counts(viewer: Viewer) -> bool:
+        return viewer.since >= ended_before(viewer.key)
+
     def session_viewer(connection: Request | WebSocket, app_name: str) -> Viewer | None:
         """Who holds a session for this app on this connection, if anyone."""
         token = connection.cookies.get(cookie("session"))
         if not token:
             return None
         try:
-            return auth.viewer_from_session(token, app_name)
+            viewer = auth.viewer_from_session(token, app_name)
         except AuthError:
             return None  # expired, tampered with, or issued for another app
+        return viewer if still_counts(viewer) else None  # or ended since
 
     def sign_in(request: Request, app_name: str):
         """Send a browser without a session to the sign-in host, to come back with a ticket."""
@@ -350,7 +378,8 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
             return message(request, 400, "Sign-in did not complete", str(e), ("/", "Try again"))
         audit("session.opened", app_name, name_of(viewer))
         response = RedirectResponse(next_path, status_code=303)
-        set_cookie(response, "session", auth.session(viewer, app_name), auth.session_seconds)
+        remaining = max(1, int(auth.expires(viewer) - time.time()))
+        set_cookie(response, "session", auth.session(viewer, app_name), remaining)
         drop_cookie(response, "pending")
         return response
 
@@ -400,9 +429,11 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         if access_groups(app) is None or not state:
             raise HTTPException(404, "there is nothing to sign in to at this address")
         try:
-            return grant(
-                request, auth.viewer_from_sso(request.cookies.get(cookie("sso"))), app, state, next
-            )
+            known_viewer = auth.viewer_from_sso(request.cookies.get(cookie("sso")))
+            # Past half its life, or ended: ask the provider again rather than vouch from
+            # memory. While the person is signed in there, they do not see it happen.
+            if not auth.stale(known_viewer) and still_counts(known_viewer):
+                return grant(request, known_viewer, app, state, next)
         except AuthError:
             pass  # not signed in yet
         if auth.kind == "dev":  # the local stub: everyone is the dev person
@@ -453,7 +484,13 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
 
     @login.get("/logout")
     def logout(request: Request):
-        """Forget the central sign-in, here and (where it offers a way) at the provider."""
+        """Forget the central sign-in, here and (where it offers a way) at the provider, and
+        end the person's sessions on every dashboard."""
+        try:
+            leaving = auth.viewer_from_sso(request.cookies.get(cookie("sso")))
+            end_sessions(leaving.key, name_of(leaving))
+        except AuthError:
+            pass  # nobody was signed in here
         elsewhere = auth.sign_out_url(settings.url("login", "/signed-out"))
         response = RedirectResponse(elsewhere or "/signed-out", status_code=303)
         drop_cookie(response, "sso")
@@ -463,8 +500,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
     def signed_out(request: Request):
         response = message(
             request, 200, "Signed out",
-            "You are signed out here. Dashboards you already opened stay open in this browser "
-            "until their own sessions end.",
+            "You are signed out, here and on every dashboard you had open.",
             (settings.url("admin"), "Sign in again"),
         )  # fmt: skip
         drop_cookie(response, "sso")
@@ -487,7 +523,8 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
                 raise HTTPException(401, str(e)) from e
         else:
             viewer = session_viewer(request, "admin")
-            if viewer is None:
+            # Opening a page with a sign-in past half its life goes round by the provider.
+            if viewer is None or (wants_page(request) and auth.stale(viewer)):
                 raise HTTPException(401, "sign in first")
         if not viewer.may_view(admin_groups):
             raise HTTPException(403, "you are signed in, but not as an administrator of dashyard")
@@ -880,7 +917,10 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         # Nothing below this line happens without a session for this very dashboard, held
         # by someone who is (still) in one of its groups.
         viewer = session_viewer(request, name)
-        if viewer is None:
+        # No session; or one past half its life on a page load, when going round by the
+        # provider for a fresh one costs the viewer nothing. Requests a page makes itself
+        # keep working until the session really ends.
+        if viewer is None or (wants_page(request) and auth.stale(viewer)):
             return sign_in(request, name)
         if not viewer.may_view(spec.access.groups):
             return message(
@@ -1043,6 +1083,17 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         )
         return parsed
 
+    @admin.post("/api/people/sign-out")
+    def api_sign_out(request: Request, body: Annotated[dict, Body()]):
+        """End every session of one person, on every dashboard. They can sign in again if
+        the provider still lets them; this is for a lost laptop, not for removing access
+        (take them out of the group at the provider for that)."""
+        person = str(body.get("email", "")).strip().lower()
+        if not person:
+            raise HTTPException(422, 'say whose sessions to end: {"email": "..."}')
+        end_sessions(person, name_of(request.state.viewer))
+        return {"signed_out": person}
+
     @admin.get("/api/deployers")
     def api_deployers():
         return contract.parse_deployers(storage.get_deployers_text())
@@ -1115,7 +1166,17 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
             return RedirectResponse(settings.url("admin"), status_code=307)
         admin_viewer(request)
         dashboards = [view(s, instance(s.name)) for s in storage.list_dashboards()]
-        return page(request, "dashboards.html", dashboards=dashboards)
+        return page(
+            request, "dashboards.html", dashboards=dashboards,
+            signed_out=request.query_params.get("signed_out"),
+        )  # fmt: skip
+
+    @admin.post("/people/sign-out")
+    def ui_sign_out(request: Request, body: Annotated[bytes, Body()]):
+        person = form_field(body, "email").strip().lower()
+        if person:
+            end_sessions(person, name_of(request.state.viewer))
+        return RedirectResponse(f"/?{urlencode({'signed_out': person})}", status_code=303)
 
     @admin.get("/register", response_class=HTMLResponse)
     def ui_register_form(request: Request, dashboard: str | None = None):
