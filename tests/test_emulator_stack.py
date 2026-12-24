@@ -19,11 +19,9 @@ import uuid
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-import aws_cdk as cdk
 import boto3
 import jwt
 import pytest
-from aws_cdk.assertions import Template
 from botocore.exceptions import ClientError
 from conftest import HTML, dashboard_yaml, register
 from cryptography import x509
@@ -39,7 +37,7 @@ ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT / "infra"))
 sys.path.insert(0, str(ROOT / "scripts"))
 import cognito as cognito_script  # noqa: E402
-from stack import DashyardStack  # noqa: E402
+import template as generator  # noqa: E402
 
 DOMAIN = "dash.example.com"
 PASSWORD = "Correct-Horse-9-Battery"
@@ -115,13 +113,26 @@ def remove(name: str) -> None:
         time.sleep(0.5)
 
 
+RELEASED = {}
+
+
 def deploy(name: str, **config) -> dict:
-    """Synthesize the stack and create it in the emulator. Returns its outputs."""
-    stack = DashyardStack(cdk.App(), name, domain=DOMAIN, **config)
-    body = json.dumps(Template.from_stack(stack).to_json(), separators=(",", ":"))
+    """Create a stack in the emulator from the released template (the one template with
+    every option a parameter), with these options as its parameters. Returns its outputs."""
+    if not RELEASED:
+        RELEASED.update(generator.build())
+    body = json.dumps(RELEASED, separators=(",", ":"))
     assert len(body) < 51200, "too big to pass inline; CloudFormation would need it in S3"
+    given = generator.parameters_for(
+        domain=DOMAIN, image="public.ecr.aws/example/dashyard:0.0.0", **config
+    )
     cfn = boto3.client("cloudformation")
-    cfn.create_stack(StackName=name, TemplateBody=body, Capabilities=["CAPABILITY_NAMED_IAM"])
+    cfn.create_stack(
+        StackName=name,
+        TemplateBody=body,
+        Capabilities=["CAPABILITY_NAMED_IAM"],
+        Parameters=[{"ParameterKey": k, "ParameterValue": v} for k, v in given.items()],
+    )
     for _ in range(180):
         found = cfn.describe_stacks(StackName=name)["Stacks"][0]
         if not found["StackStatus"].endswith("IN_PROGRESS"):
@@ -252,6 +263,74 @@ def test_the_stack_deploys_and_every_setting_dashyard_reads_is_resolved(stack, e
         PolicyArn=environment["DASHYARD_DASHBOARD_BOUNDARY_ARN"]
     )
     assert boundary["Policy"]["Arn"] == stack["DashboardBoundaryArn"]
+
+
+def test_the_same_template_with_other_parameters_is_a_different_deployment(emulator, certificate):
+    """Your own provider, any bucket, two dashyards, tags allowed: all by parameter."""
+    name = f"dashyard-{uuid.uuid4().hex[:8]}"
+    outputs = deploy(
+        name,
+        certificate_arn=certificate,
+        oidc_issuer="https://id.example.com/realms/acme",
+        oidc_client_id="dashyard-client",
+        oidc_groups_claim="roles",
+        admin_groups="platform-team,data-leads",
+        data_buckets="*",
+        image_registries="public.ecr.aws/my-org/,grafana/",
+        require_digests="false",
+        dashyard_instances="2",
+    )
+    try:
+        assert "UserPoolId" not in outputs and "GitHubPushRoleArn" not in outputs
+        ecs = boto3.client("ecs")
+        services = ecs.list_services(cluster=outputs["ClusterName"])["serviceArns"]
+        (service,) = ecs.describe_services(cluster=outputs["ClusterName"], services=services)[
+            "services"
+        ]
+        assert service["desiredCount"] == 2
+        definition = ecs.describe_task_definition(taskDefinition=service["taskDefinition"])
+        (container,) = definition["taskDefinition"]["containerDefinitions"]
+        assert container["image"] == "public.ecr.aws/example/dashyard:0.0.0"
+        environment = {e["name"]: e["value"] for e in container["environment"]}
+        assert environment["DASHYARD_OIDC_ISSUER"] == "https://id.example.com/realms/acme"
+        assert environment["DASHYARD_OIDC_CLIENT_ID"] == "dashyard-client"
+        assert environment["DASHYARD_OIDC_GROUPS_CLAIM"] == "roles"
+        assert environment["DASHYARD_ADMIN_GROUPS"] == "platform-team,data-leads"
+        assert environment["DASHYARD_DATA_BUCKETS"] == "*"
+        assert environment["DASHYARD_REQUIRE_DIGESTS"] == "false"
+        assert environment["DASHYARD_SECRETS_PREFIX"] == ""
+        assert environment["DASHYARD_DOMAIN"] == DOMAIN
+        registries = environment["DASHYARD_IMAGE_REGISTRIES"].split(",")
+        assert (
+            registries[1:] == ["public.ecr.aws/my-org/", "grafana/"] and "dkr.ecr" in registries[0]
+        )
+        iam = boto3.client("iam")
+        boundary = iam.get_policy(PolicyArn=outputs["DashboardBoundaryArn"])["Policy"]
+        document = iam.get_policy_version(
+            PolicyArn=outputs["DashboardBoundaryArn"], VersionId=boundary["DefaultVersionId"]
+        )["PolicyVersion"]["Document"]
+        allow = next(s for s in document["Statement"] if s["Effect"] == "Allow")
+        assert allow["Resource"] == "*"  # any bucket, as asked
+    finally:
+        remove(name)
+
+
+def test_parameters_the_stack_would_refuse_do_not_deploy(emulator, certificate):
+    cfn = boto3.client("cloudformation")
+    name = f"dashyard-{uuid.uuid4().hex[:8]}"
+    with pytest.raises(ClientError, match="DataBuckets"):  # refused before anything is made
+        deploy(name, certificate_arn=certificate, cognito="true", data_buckets="s3://sales-data/")
+    with pytest.raises(pytest.fail.Exception):  # a rule: Cognito and a provider of your own
+        deploy(
+            name,
+            certificate_arn=certificate,
+            cognito="true",
+            oidc_issuer="https://id.example.com",
+            data_buckets="sales-data",
+        )
+    assert name not in [
+        s["StackName"] for s in cfn.describe_stacks()["Stacks"] if "COMPLETE" == s["StackStatus"]
+    ]
 
 
 def test_the_private_variant_deploys_with_no_route_out(emulator, certificate):
@@ -392,7 +471,7 @@ def sales(dashyard, people, environment) -> dict:
     """A dashboard registered through the API with an administrator's Cognito token."""
     app, _ = dashyard
     name = f"sales-{uuid.uuid4().hex[:6]}"
-    image = f"{environment['DASHYARD_IMAGE_REGISTRIES']}@{DIGEST}"
+    image = f"{environment['DASHYARD_IMAGE_REGISTRIES'].split(',')[0]}@{DIGEST}"
     api = client(app, "admin", people["root"])
     created = register(api, dashboard_yaml(name, image=image, data=["s3://sales-data/2026/"]))
     assert created.status_code == 201, created.text
@@ -402,7 +481,10 @@ def sales(dashyard, people, environment) -> dict:
 def test_the_deployments_allowlists_apply(dashyard, people, environment, sales):
     api = sales["api"]
     by_tag = register(
-        api, dashboard_yaml("x", image=f"{environment['DASHYARD_IMAGE_REGISTRIES']}:latest")
+        api,
+        dashboard_yaml(
+            "x", image=f"{environment['DASHYARD_IMAGE_REGISTRIES'].split(',')[0]}:latest"
+        ),
     )
     assert by_tag.status_code == 422 and "named by digest" in by_tag.text
     elsewhere = register(api, dashboard_yaml("x", image=f"docker.io/evil/miner@{DIGEST}"))
@@ -520,7 +602,7 @@ def test_a_dashboards_secrets_reach_ecs_by_name_and_only_ecs_may_read_them(
 ):
     app, _ = dashyard
     name = f"ops-{uuid.uuid4().hex[:6]}"
-    image = f"{environment['DASHYARD_IMAGE_REGISTRIES']}@{DIGEST}"
+    image = f"{environment['DASHYARD_IMAGE_REGISTRIES'].split(',')[0]}@{DIGEST}"
     api = client(app, "admin", people["root"])
     vault = boto3.client("secretsmanager")
     wanted = {"DB_PASSWORD": f"dashyard/{name}/db:password", "API_TOKEN": f"dashyard/{name}/api"}

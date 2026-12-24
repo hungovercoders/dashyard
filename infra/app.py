@@ -35,6 +35,7 @@ try:
         cognito_domain_prefix=context("cognito_domain_prefix"),
         dashyard_instances=context("dashyard_instances"),
         secrets_prefix=context("secrets_prefix"),
+        image=context("image"),
     )
 except StackConfigError as e:
     sys.exit(f"\ndashyard cannot be deployed yet:\n{e}\n")

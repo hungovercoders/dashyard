@@ -70,6 +70,7 @@ jobs:
             --metadata-file built.json \
             --push
           digest="$(python3 -c 'import json; print(json.load(open("built.json"))["containerimage.digest"])')"
+          echo "$digest" > digest.txt
           {
             echo
             echo "### Image"
@@ -81,7 +82,15 @@ jobs:
             echo
             echo "Built on \`$base\`. The image carries a list of what it contains (an SBOM attestation)."
           } >> notes.md
+      - uses: astral-sh/setup-uv@v5
+      - name: The template, with this release's image as its default
+        run: |
+          uv run python infra/template.py \
+            --image "$IMAGE@$(cat digest.txt)" --version "${GITHUB_REF_NAME#v}" \
+            > dashyard.template.json
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file notes.md --verify-tag
+        run: |
+          gh release create "$GITHUB_REF_NAME" dashyard.template.json \
+            --title "$GITHUB_REF_NAME" --notes-file notes.md --verify-tag

@@ -16,6 +16,7 @@ from aws_cdk.assertions import Match, Template
 from botocore.exceptions import ClientError
 
 from dashyard.config import Settings
+from dashyard.contract import Policy
 from dashyard.runner import NO_TIMEOUT, TIMEOUT_EXIT_CODE, FargateRunner, Job, data_policy
 
 ROOT = Path(__file__).parent.parent
@@ -148,7 +149,7 @@ def test_the_allowlists_reach_dashyard_and_default_to_the_stacks_own_registry(te
     assert environment["DASHYARD_DATA_BUCKETS"] == "sales-data,shared-data"
     registries = environment["DASHYARD_IMAGE_REGISTRIES"]
     # The stack's own ECR repository, and nothing after it.
-    assert "Dashboards" in str(registries) and registries["Fn::Join"][1][-1] == {"Ref": ANY}
+    assert "Dashboards" in str(registries) and registries["Fn::Join"][1][-2:] == [{"Ref": ANY}, ","]
 
     more = {**CONFIG, "image_registries": "public.ecr.aws/my-org/, grafana/"}
     environment = _environment(Template.from_stack(DashyardStack(cdk.App(), "dashyard", **more)))
@@ -173,7 +174,12 @@ def test_any_bucket_or_registry_has_to_be_asked_for_by_name(template):
     assert allow["Resource"] == "*" and deny["Effect"] == "Deny"  # still never its own bucket
     environment = _environment(open_template)
     assert environment["DASHYARD_DATA_BUCKETS"] == "*"
-    assert environment["DASHYARD_IMAGE_REGISTRIES"] == "*"
+    # After the stack's own repository; dashyard reads a * among them as any registry.
+    assert environment["DASHYARD_IMAGE_REGISTRIES"]["Fn::Join"][1][-1] == ",*"
+    assert Policy.allowlist("123456789012.dkr.ecr.eu-west-2.amazonaws.com/dashboards,*") is None
+    assert Policy.allowlist("123456789012.dkr.ecr.eu-west-2.amazonaws.com/dashboards,") == (
+        "123456789012.dkr.ecr.eu-west-2.amazonaws.com/dashboards",
+    )
     with pytest.raises(StackConfigError, match="not a bucket name"):
         DashyardStack(cdk.App(), "dashyard", **{**CONFIG, "data_buckets": "s3://sales-data/"})
 
@@ -192,8 +198,8 @@ def test_the_boundary_caps_dashboards_at_read_only_s3_in_the_allowed_buckets(tem
     assert allow["Effect"] == "Allow"
     assert allow["Resource"] == [
         "arn:aws:s3:::sales-data",
-        "arn:aws:s3:::sales-data/*",
         "arn:aws:s3:::shared-data",
+        "arn:aws:s3:::sales-data/*",
         "arn:aws:s3:::shared-data/*",
     ]
     assert sorted(allow["Action"]) == ["s3:GetBucketLocation", "s3:GetObject", "s3:ListBucket"]
@@ -648,7 +654,7 @@ def test_cognito_takes_the_place_of_a_provider_of_your_own(with_cognito):
         assert output in with_cognito.find_outputs("*")
 
 
-def test_each_admin_group_gets_a_cognito_group(with_cognito):
+def test_the_first_admin_group_gets_a_cognito_group(with_cognito):
     config = {k: v for k, v in CONFIG.items() if not k.startswith("oidc")}
     two = Template.from_stack(
         DashyardStack(
@@ -660,7 +666,7 @@ def test_each_admin_group_gets_a_cognito_group(with_cognito):
         g["Properties"]["GroupName"]
         for g in two.find_resources("AWS::Cognito::UserPoolGroup").values()
     )
-    assert names == ["data-leads", "platform-team"]
+    assert names == ["platform-team"]  # the rest are made when someone is first put in them
     assert _environment(two)["DASHYARD_ADMIN_GROUPS"] == "platform-team,data-leads"
     two.has_resource_properties("AWS::Cognito::UserPoolDomain", {"Domain": "acme-dashyard"})
 
@@ -854,8 +860,8 @@ def test_private_dashboards_reach_only_ecr_logs_and_the_allowed_buckets(private)
     assert sorted(data["Action"]) == ["s3:GetBucketLocation", "s3:GetObject", "s3:ListBucket"]
     assert data["Resource"] == [
         "arn:aws:s3:::sales-data",
-        "arn:aws:s3:::sales-data/*",
         "arn:aws:s3:::shared-data",
+        "arn:aws:s3:::sales-data/*",
         "arn:aws:s3:::shared-data/*",
     ]
     assert layers["Action"] == "s3:GetObject" and "starport-layer-bucket" in json.dumps(
@@ -877,6 +883,23 @@ def test_the_sidecar_image_comes_from_this_account_when_dashboards_are_private(p
 
     assert "public.ecr.aws" in sidecar_image(template)
     assert "public.ecr.aws" not in sidecar_image(private) and "dkr.ecr" in sidecar_image(private)
+    # ...through a pull-through cache: ECR fetches the public image itself, so nothing is
+    # built from a checkout and the task needs no route out.
+    assert "/ecr-public/docker/library/busybox:stable" in sidecar_image(private)
+    private.has_resource_properties(
+        "AWS::ECR::PullThroughCacheRule",
+        {"EcrRepositoryPrefix": "ecr-public", "UpstreamRegistryUrl": "public.ecr.aws"},
+    )
+    template.resource_count_is("AWS::ECR::PullThroughCacheRule", 0)
+    assert "ecr:BatchImportUpstreamImage" in json.dumps(private.to_json())
+    assert "ecr:BatchImportUpstreamImage" not in json.dumps(template.to_json())
+
+
+def test_given_a_released_image_nothing_is_built_from_the_checkout():
+    released = _stack(image="public.ecr.aws/example/dashyard:0.1.0", private_dashboards="true")
+    text = json.dumps(released.to_json())
+    assert "public.ecr.aws/example/dashyard:0.1.0" in text
+    assert "cdk-hnb659fds" not in text  # no CDK asset: no bootstrap needed to deploy it
 
 
 def test_private_dashboards_cannot_be_combined_with_other_registries_or_any_bucket_policy():

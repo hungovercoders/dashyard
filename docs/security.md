@@ -27,7 +27,7 @@ test run; "template" means an assertion on the CloudFormation template.
 | --- | --- | --- |
 | `DashyardTaskDefTaskRole` | dashyard itself | Read and write its own state bucket. Run, describe and stop tasks in its own cluster; register task definitions. Create, tag and delete IAM roles **only under `/dashyard/` and only with the boundary attached**. Pass those roles, and the dashboard execution role, to ECS only. Read the dashboards' log group. With `secrets_prefix`: look up (not read) secrets under the prefix. |
 | `DashyardTaskDefExecutionRole` | ECS, to start dashyard | Pull dashyard's image, write its logs. |
-| `DashboardExecutionRole` | ECS, to start a dashboard | Pull images from the stack's repository, write the dashboards' logs. With `secrets_prefix`: read secrets under the prefix. |
+| `DashboardExecutionRole` | ECS, to start a dashboard | Pull images from the stack's repository, write the dashboards' logs. With `secrets_prefix`: read secrets under the prefix. With `private_dashboards`: have this account's registry fetch and keep the timeout sidecar's public image. |
 | `TemplateTaskRole` | nothing | A placeholder with no permissions; each dashboard runs with its own role instead. |
 | `GitHubPushRole` | GitHub Actions, only with `github_repositories` | Push images to the stack's repository. Assumable only by the named repositories. |
 
