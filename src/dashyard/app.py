@@ -475,11 +475,27 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
 
     specs: dict[str, tuple[float, DashboardSpec | None]] = {}  # briefly cached, for the gateway
 
+    # The names that exist, so that a request for any other name (they come from the Host
+    # header of anyone at all, signed in or not) is answered without asking S3. Kept up to
+    # date by register and delete here, and re-listed at most once per sweep interval for
+    # what another dashyard process may have registered.
+    known = {"names": set(storage.list_names()), "listed": time.time()}
+
+    def is_registered(name: str) -> bool:
+        if name in known["names"]:
+            return True
+        if time.time() - known["listed"] > SWEEP_SECONDS:
+            known["listed"] = time.time()  # first, so a burst of requests lists once
+            known["names"] = set(storage.list_names())
+        return name in known["names"]
+
     def cached_spec(name: str) -> DashboardSpec | None:
         now = time.time()
         cached = specs.get(name)
         if cached and cached[0] > now:
             return cached[1]
+        if not is_registered(name):
+            return None
         spec = storage.get_dashboard(name)
         # Names come from the Host header of anyone at all, so the cache must stay small
         # whatever is thrown at it: forget what has expired, and if that is not enough,
@@ -506,6 +522,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         if storage.get_dashboard_text(spec.name) != text:
             runner.prepare(job_for(spec))  # in AWS: its role, limited to its data locations
             storage.put_dashboard(spec.name, text)
+            known["names"].add(spec.name)
             specs.pop(spec.name, None)
             stop(spec.name, held=False)
         return spec
@@ -516,6 +533,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         # container nothing would ever stop (see start()).
         with locks[name]:
             storage.delete_definition(name)
+            known["names"].discard(name)
             specs.pop(name, None)
             stop(name)
             storage.delete_instance(name)
@@ -651,7 +669,9 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         ones up. Returns the names it stopped."""
         now = now or time.time()
         idle = []
-        for spec in storage.list_dashboards():
+        listed = storage.list_dashboards()
+        known["names"], known["listed"] = {s.name for s in listed}, time.time()
+        for spec in listed:
             with locks[spec.name]:
                 if storage.get_dashboard_text(spec.name) is None:
                     continue  # removed since it was listed

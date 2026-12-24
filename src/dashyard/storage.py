@@ -72,14 +72,18 @@ class Storage:
         text = self.get_dashboard_text(name)
         return contract.parse_dashboard(text) if text is not None else None
 
-    def list_dashboards(self) -> list[contract.DashboardSpec]:
+    def list_names(self) -> list[str]:
+        """The names of the registered dashboards, without reading any of them."""
         prefix = contract.DASHBOARDS_PREFIX
         names = []
         for page in self.s3.get_paginator("list_objects_v2").paginate(
             Bucket=self.bucket, Prefix=prefix, Delimiter="/"
         ):
             names += [p["Prefix"][len(prefix) : -1] for p in page.get("CommonPrefixes", [])]
-        specs = (self.get_dashboard(n) for n in sorted(names))
+        return sorted(names)
+
+    def list_dashboards(self) -> list[contract.DashboardSpec]:
+        specs = (self.get_dashboard(n) for n in self.list_names())
         return [s for s in specs if s is not None]
 
     def delete_definition(self, name: str) -> None:

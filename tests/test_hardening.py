@@ -41,12 +41,61 @@ def test_a_request_racing_a_removal_does_not_start_an_orphan_container(admin, on
 # --- names from the Host header ------------------------------------------------------
 
 
-def test_unknown_hosts_cannot_grow_the_cache_without_bound(app, on):
+def count_s3_calls(app, monkeypatch) -> list[str]:
+    """Record every call dashyard makes to its bucket from here on."""
+    calls: list[str] = []
+    s3 = app.state.storage.s3
+    for operation in ("get_object", "put_object", "list_objects_v2", "get_paginator"):
+        real = getattr(s3, operation)
+
+        def spy(*args, _real=real, _operation=operation, **kwargs):
+            calls.append(_operation)
+            return _real(*args, **kwargs)
+
+        monkeypatch.setattr(s3, operation, spy)
+    return calls
+
+
+def test_requests_for_unknown_hosts_cost_no_s3_calls_and_no_memory(app, admin, on, monkeypatch):
+    register(admin, dashboard_yaml("sales"))
+    calls = count_s3_calls(app, monkeypatch)
     client = on("x", signed_in=False)
     for i in range(SPEC_CACHE_SIZE + 300):
         host = f"h{i}-{uuid.uuid4().hex[:6]}.{DOMAIN}"
         assert client.get("/", headers={"Host": host}).status_code == 404
+    assert (
+        client.get(
+            "/login?app=nothing-here&state=s", headers={"Host": f"login.{DOMAIN}"}
+        ).status_code
+        == 404
+    )
+    assert calls == []  # not one, however many names are tried
     assert len(app.state.specs) <= SPEC_CACHE_SIZE
+    assert on("sales").get("/").status_code == 503  # a real one is still found (and starts)
+
+
+def test_a_dashboard_is_reachable_the_moment_it_is_registered_and_gone_when_removed(admin, on):
+    assert on("fresh").get("/").status_code == 404
+    register(admin, dashboard_yaml("fresh"))
+    assert on("fresh").get("/").status_code == 503  # starting
+    admin.delete("/api/dashboards/fresh")
+    assert on("fresh").get("/").status_code == 404
+
+
+def test_a_dashboard_registered_by_another_dashyard_is_found_within_a_sweep_interval(
+    settings, runner, admin, app, on, monkeypatch
+):
+    other = create_app(settings, runner)  # started before the dashboard exists
+    register(admin, dashboard_yaml("sales"))
+    client = TestClient(other, base_url=f"http://sales.{DOMAIN}", cookies=on("sales").cookies)
+    assert client.get("/").status_code == 404  # it listed a moment ago and does not ask again yet
+    calls = count_s3_calls(other, monkeypatch)
+    later = time.time() + 16
+    monkeypatch.setattr("dashyard.app.time.time", lambda: later)
+    assert client.get("/").status_code == 503
+    for i in range(50):  # and a flood of unknown names right after still lists at most once
+        client.get("/", headers={"Host": f"nope{i}.{DOMAIN}"})
+    assert calls.count("get_paginator") == 1
 
 
 # --- two dashyards side by side, as during a deploy of dashyard itself -----------------
