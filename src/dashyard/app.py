@@ -61,6 +61,9 @@ SWEEP_SECONDS = 15  # how often idle dashboards are looked for
 ROUTE_CACHE_SECONDS = 15
 SPEC_CACHE_SECONDS = 5
 SPEC_CACHE_SIZE = 1024
+# How long a dashboard may stay claimed by a process that has not launched its container
+# yet, before the claim is taken to be abandoned.
+CLAIM_SECONDS = 300
 USAGE_EVENTS = ("session.opened", "container.started", "container.stopped")
 ENDED_CACHE_SECONDS = 30  # how long "sign this person out everywhere" takes to bite
 LOG_LINES = 200  # how much of a container's output the admin UI shows
@@ -677,26 +680,48 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         entry["last"] = time.time()
         return entry
 
+    # More than one dashyard process may be looking after the same dashboards (two tasks
+    # behind the load balancer, or the old and new one during a deploy). The lock above
+    # only orders threads in this process, so every change to an instance record goes
+    # through storage.change_instance: S3 refuses a write based on a stale read, and the
+    # change is made again on what is really there. Each change below says what it expects
+    # to find and leaves the record alone otherwise.
+
     def stopped(
         inst: Instance, error: str | None = None, held: bool = False, why: str = ""
     ) -> Instance:
-        audit(
-            "container.stopped", inst.name, "dashyard",
-            why=why or ("it failed" if error else "stopped"),
-            instance=inst.instance_id,
-        )  # fmt: skip
-        inst.status, inst.error, inst.held = "stopped", error, held
-        inst.stopped_at = datetime.now(UTC)
-        storage.put_instance(inst)
+        """Record that this container has stopped, and stop it. If another process already
+        recorded that, its record (and its reason) stands."""
+        marked = []
+
+        def mark(current: Instance | None) -> Instance | None:
+            marked.clear()
+            if current is None or current.instance_id != inst.instance_id:
+                return None  # replaced by a newer one: nothing of ours to record
+            if current.status == "stopped":
+                return None  # already recorded
+            current.status, current.error, current.held = "stopped", error, held
+            current.stopped_at = datetime.now(UTC)
+            marked.append(True)
+            return current
+
+        stored = storage.change_instance(inst.name, mark)
         routes.pop(inst.name, None)
         usage.pop(inst.name, None)
+        if marked:  # said once, by whoever recorded it
+            audit(
+                "container.stopped", inst.name, "dashyard",
+                why=why or ("it failed" if error else "stopped"),
+                instance=inst.instance_id,
+            )  # fmt: skip
         if inst.handle:
-            try:  # keep what it last said: locally its output goes when the container does
-                storage.put_log(inst.name, runner.logs(inst.handle, LOG_LINES)[-LOG_BYTES:])
-            except Exception:  # noqa: BLE001 - logs are a convenience; stopping is not
-                log.exception("could not keep the logs of %s", inst.name)
-            runner.stop(inst.handle)
-        return inst
+            if marked:
+                try:  # keep what it last said: locally its output goes with the container
+                    storage.put_log(inst.name, runner.logs(inst.handle, LOG_LINES)[-LOG_BYTES:])
+                except Exception:  # noqa: BLE001 - logs are a convenience; stopping is not
+                    log.exception("could not keep the logs of %s", inst.name)
+            runner.stop(inst.handle)  # harmless if someone else already has
+        return stored if stored is not None else inst
 
     def logs_of(name: str) -> dict:
         """The recent output of a dashboard's container: the running one, or else the last
@@ -711,7 +736,14 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
 
     def refresh(inst: Instance | None) -> Instance | None:
         """Bring an instance record up to date with what its container is doing."""
-        if inst is None or inst.status == "stopped" or inst.handle is None:
+        if inst is None or inst.status == "stopped":
+            return inst
+        if inst.handle is None:
+            # Claimed by a process that has not launched it yet (see start). If that was
+            # long ago the process died half-way: give the claim up so it can be started.
+            age = (datetime.now(UTC) - inst.started_at).total_seconds()
+            if age > CLAIM_SECONDS:
+                return stopped(inst, why="its start was never finished")
             return inst
         state = runner.poll(inst.handle)
         if not state.running:
@@ -729,9 +761,8 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         if inst.status == "starting":
             address = inst.address or runner.address(inst.handle, inst.port)
             limit = inst.start_timeout_seconds or settings.start_timeout_seconds
-            if address and _answers(address, inst.health_path):
-                inst.status = "running"
-            elif (datetime.now(UTC) - inst.started_at).total_seconds() > limit:
+            ready = bool(address and _answers(address, inst.health_path))
+            if not ready and (datetime.now(UTC) - inst.started_at).total_seconds() > limit:
                 if inst.health_path:
                     reason = (
                         f"{inst.health_path} on port {inst.port} did not answer with a "
@@ -745,9 +776,19 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
                         "container listens on"
                     )
                 return stopped(inst, reason)
-            if address != inst.address or inst.status == "running":
-                inst.address = address
-                storage.put_instance(inst)
+            if address != inst.address or ready:
+
+                def advance(current: Instance | None) -> Instance | None:
+                    if current is None or current.instance_id != inst.instance_id:
+                        return None
+                    if current.status == "stopped":
+                        return None  # stopped meanwhile: that stands
+                    current.address = address
+                    if ready:
+                        current.status = "running"
+                    return current
+
+                inst = storage.change_instance(inst.name, advance) or inst
         return inst
 
     def instance(name: str) -> Instance | None:
@@ -762,7 +803,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
             if storage.get_dashboard_text(spec.name) is None:
                 # Removed while this request was on its way here with the old definition.
                 raise HTTPException(404, f"there is no dashboard called '{spec.name}'")
-            inst = Instance(
+            claim = Instance(
                 name=spec.name,
                 status="starting",
                 instance_id=contract.new_instance_id(),
@@ -771,6 +812,16 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
                 start_timeout_seconds=spec.start_timeout_seconds,
                 started_at=datetime.now(UTC),
             )
+
+            # First claim the dashboard in the shared record, and only then launch: of two
+            # processes that both find it stopped, one's claim is refused, and it waits for
+            # the other's container instead of starting a second.
+            def take(found: Instance | None) -> Instance | None:
+                return claim if found is None or found.status == "stopped" else None
+
+            inst = storage.change_instance(spec.name, take)
+            if inst.instance_id != claim.instance_id:
+                return inst  # another process got there first: theirs is the one
             env = {
                 **spec.env,
                 "AWS_REGION": settings.region,
@@ -779,28 +830,44 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
                 # To check the X-Dashyard-Viewer header with (see docs/sign-in.md).
                 "DASHYARD_VIEWER_PUBLIC_KEY": auth.viewer_public_key,
             }
+            handle, failure = None, None
             try:
                 # The allowlists may have been narrowed since this was registered.
                 problems = contract.policy_problems(spec, policy)
                 if problems:
                     raise RuntimeError("no longer allowed here. " + "; ".join(problems))
-                inst.handle = runner.start(job_for(spec), inst.instance_id, env)
+                handle = runner.start(job_for(spec), claim.instance_id, env)
             except Exception as e:  # noqa: BLE001 - any start failure is shown to the admin
-                inst.status, inst.error = "stopped", f"could not start: {e}"
-                inst.stopped_at = datetime.now(UTC)
-            storage.put_instance(inst)
-            if inst.status != "stopped":
+                failure = f"could not start: {e}"
+
+            def launched(found: Instance | None) -> Instance | None:
+                if found is None or found.instance_id != claim.instance_id:
+                    return None
+                if found.status == "stopped":
+                    return None  # stopped while it was being launched: that stands
+                if failure:
+                    found.status, found.error = "stopped", failure
+                    found.stopped_at = datetime.now(UTC)
+                else:
+                    found.handle = handle
+                return found
+
+            inst = storage.change_instance(spec.name, launched) or claim
+            ours = inst.instance_id == claim.instance_id
+            if handle and not (ours and inst.handle == handle):
+                runner.stop(handle)  # nobody is waiting for it any more: do not leave it running
+            if failure:
+                audit("container.failed-to-start", spec.name, by, error=failure)
+            elif ours and inst.status != "stopped":
                 touch(spec.name)
-                audit("container.started", spec.name, by, instance=inst.instance_id)
-            else:
-                audit("container.failed-to-start", spec.name, by, error=inst.error)
+                audit("container.started", spec.name, by, instance=claim.instance_id)
             return inst
 
     def stop(name: str, held: bool = True, why: str = "") -> Instance | None:
         with locks[name]:
             inst = storage.get_instance(name)
             if inst is not None and inst.status != "stopped":
-                stopped(inst, held=held, why=why)
+                inst = stopped(inst, held=held, why=why)
             return inst
 
     def visit(spec: DashboardSpec, by: str) -> Instance:
@@ -833,8 +900,18 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
                     # sees the traffic; the other must not conclude the dashboard is idle.
                     seen = time.time() if used["sockets"] else used["last"]
                     if seen > (inst.last_used or 0) + 1:
-                        inst.last_used = seen
-                        storage.put_instance(inst)
+                        current_id = inst.instance_id
+
+                        def note(found: Instance | None, seen=seen, current_id=current_id):
+                            if found is None or found.instance_id != current_id:
+                                return None
+                            if found.status == "stopped":
+                                return None
+                            found.last_used = max(found.last_used or 0, seen)
+                            return found
+
+                        inst = storage.change_instance(spec.name, note) or inst
+                        live = inst.status != "stopped"
                 if spec.kept_up(datetime.fromtimestamp(now, UTC)):
                     retry = inst is None or not (
                         inst.held

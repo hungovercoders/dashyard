@@ -51,6 +51,7 @@ class DashyardStack(Stack):
         private_dashboards: str | None = None,
         cognito: str | None = None,
         cognito_domain_prefix: str | None = None,
+        dashyard_instances: str | None = None,
         **kwargs,
     ) -> None:
         super().__init__(scope, id, **kwargs)
@@ -105,6 +106,8 @@ class DashyardStack(Stack):
             raise StackConfigError("\n".join(["these are required:", *missing]))
         if require_digests not in (None, "true", "false"):
             raise StackConfigError("require_digests: say true or false (the default is true)")
+        if dashyard_instances is not None and dashyard_instances not in ("1", "2", "3", "4"):
+            raise StackConfigError("dashyard_instances: a number from 1 to 4 (the default is 1)")
         if private_dashboards not in (None, "true", "false"):
             raise StackConfigError("private_dashboards: say true or false (the default is false)")
         private = private_dashboards == "true"
@@ -369,7 +372,9 @@ class DashyardStack(Stack):
             cluster=cluster,
             cpu=512,
             memory_limit_mib=1024,
-            desired_count=1,  # idle tracking is in memory: exactly one instance in v0
+            # More than one keeps dashboards reachable when a dashyard task dies or is
+            # being replaced. They share everything through the state bucket.
+            desired_count=int(dashyard_instances or 1),
             min_healthy_percent=100,
             circuit_breaker=ecs.DeploymentCircuitBreaker(rollback=True),
             assign_public_ip=True,

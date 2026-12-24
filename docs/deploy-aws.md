@@ -87,6 +87,9 @@ Optional:
 - `-c cognito=true`, in place of `oidc_issuer` and `oidc_client_id`: the stack makes a
   Cognito user pool for dashyard. See
   [sign-in](sign-in.md#a-cognito-user-pool-of-dashyards-own).
+- `-c dashyard_instances=2`: run two dashyard tasks behind the load balancer (up to 4),
+  so that dashboards stay reachable when one dies or is being replaced. See
+  [more than one dashyard](#more-than-one-dashyard).
 - `-c private_dashboards=true`: run dashboard tasks in subnets with no route to the
   internet. See [private dashboards](#private-dashboards).
 - `-c github_repositories=my-org/sales-dashboard,my-org/ops`: create a role those
@@ -111,7 +114,7 @@ alias) to the `LoadBalancerDnsName` output. The stack does not manage DNS.
 | ECR repository | For dashboard images. Retained. |
 | VPC | Two public subnets. No NAT gateway. With `private_dashboards`, two more subnets with no route out, and four VPC endpoints. |
 | ECS cluster | Fargate. |
-| dashyard | One Fargate task behind an Application Load Balancer: HTTPS with your certificate, HTTP redirected, idle timeout 10 minutes so quiet WebSockets survive. |
+| dashyard | One Fargate task (more with `dashyard_instances`) behind an Application Load Balancer: HTTPS with your certificate, HTTP redirected, idle timeout 10 minutes so quiet WebSockets survive. |
 | Task template | Copied for each dashboard, with its image, port, size and role. Includes a sidecar that stops a task after 12 hours as a backstop (not for `always_on`). |
 | Security groups | Dashboard tasks accept connections from dashyard's tasks only. No address range is allowed in. |
 | Permissions boundary | The most any dashboard's role can be allowed: read-only S3, in the buckets you named, never dashyard's bucket. |
@@ -151,6 +154,33 @@ cluster, and manage those roles. It has no access to any dashboard's data.
 
 Dashboard images must be in the stack's ECR repository (`EcrRepositoryUri`), or public
 and under an entry of `image_registries`.
+
+## More than one dashyard
+
+By default there is one dashyard task. If it stops, every dashboard is unreachable until
+ECS has replaced it. `-c dashyard_instances=2` runs two.
+
+They share nothing but the state bucket, and every change to a dashboard's record there
+is a conditional write: S3 refuses a write based on a stale read, and dashyard redoes it
+on what is really there. What that guarantees, each with a test that runs two dashyards
+against one bucket (`tests/test_concurrency.py`):
+
+- two first visits arriving at different tasks start one container, not two: a task
+  claims the dashboard in the record before launching anything, and the loser waits for
+  the winner's container;
+- a stop or a failure recorded by one task is not overwritten by the other;
+- a dashboard being used through one task is not idle to the other;
+- a container's stop is recorded, and its running time counted, once;
+- if a task dies half-way through starting a dashboard, the claim is given up after five
+  minutes and the dashboard can be started again.
+
+What it does not give you: an open WebSocket belongs to the task that accepted it, so
+when a task dies the dashboards open through it reconnect (browsers do this themselves).
+A newly registered dashboard is known to the other task within 15 seconds. Signing
+someone out everywhere reaches the other task within 30 seconds.
+
+**Status:** tested with two dashyard processes on one bucket in the AWS Emulator. Not run
+as two real tasks behind a load balancer.
 
 ## Private dashboards
 

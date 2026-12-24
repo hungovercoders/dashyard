@@ -116,8 +116,9 @@ v0 leaves these out on purpose:
   fixed monthly cost.
 - **Multi-tenant hosting.** One organisation per deployment.
 - **Public (unauthenticated) dashboards.** Every dashboard needs `access.groups`.
-- **Autoscaling beyond one instance.** One container per dashboard, and one instance of
-  dashyard itself (idle tracking is in memory).
+- **Autoscaling.** One container per dashboard. dashyard itself can run as several tasks
+  (`-c dashyard_instances=2`) so that one dying does not take dashboards offline, but it
+  does not scale itself with load.
 - **Custom domains per dashboard.** Addresses are always `<name>.<apps domain>`.
 - **Billing.** dashyard shows who opened each dashboard and how long it ran (below), but
   it does not meter usage for charging anyone.

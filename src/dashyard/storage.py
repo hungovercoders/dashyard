@@ -244,6 +244,20 @@ class Storage:
         key = contract.instance_key(instance.name)
         self._put(key, instance.model_dump_json(), "application/json")
 
+    def change_instance(self, name: str, change) -> contract.Instance | None:
+        """Change a dashboard's instance record without overwriting what another dashyard
+        process wrote meanwhile. ``change`` is given the record as it is now (or None) and
+        returns the record to store, or None to leave it. It may be called more than once.
+        Returns the record as it then stands."""
+
+        def as_text(text: str) -> str | None:
+            current = contract.Instance.model_validate_json(text) if text else None
+            wanted = change(current)
+            return None if wanted is None else wanted.model_dump_json()
+
+        text = self._update(contract.instance_key(name), "application/json", as_text, "")
+        return contract.Instance.model_validate_json(text) if text else None
+
     def get_instance(self, name: str) -> contract.Instance | None:
         text = self._get(contract.instance_key(name))
         return contract.Instance.model_validate_json(text) if text is not None else None
