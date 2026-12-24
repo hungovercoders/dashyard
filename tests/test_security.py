@@ -135,7 +135,7 @@ def test_signing_out_also_signs_out_at_a_provider_that_offers_it(settings, runne
     }
     monkeypatch.setattr(
         auth_module, "discover",
-        lambda issuer, ca="": {**published, "end_session_endpoint": "https://id.example.com/logout"},
+        lambda *_: {**published, "end_session_endpoint": "https://id.example.com/logout"},
     )  # fmt: skip
     for cognito, parameter in ((False, "post_logout_redirect_uri"), (True, "logout_uri")):
         app = create_app(dataclasses.replace(settings, oidc_cognito=cognito), runner)
