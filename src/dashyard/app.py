@@ -18,6 +18,7 @@ import secrets
 import threading
 import time
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path as FsPath
@@ -246,6 +247,38 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
     def healthz():
         return {"ok": True}
 
+    # --- the audit log -------------------------------------------------------------------
+    # Who did what, as one small object per event in dashyard's bucket. Written from a
+    # single background thread, so recording an event never slows or fails the request
+    # that caused it. Never holds tokens, cookies or env values.
+
+    scribe = ThreadPoolExecutor(max_workers=1, thread_name_prefix="audit")
+
+    def audit(event: str, dashboard: str | None, who: str, **detail) -> None:
+        record = {
+            "at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+            "event": event,
+            "dashboard": dashboard,
+            "who": who,
+            **detail,
+        }
+
+        def write() -> None:
+            try:
+                storage.put_audit(record)
+            except Exception:  # noqa: BLE001 - losing a record must not break anything else
+                log.exception("could not write audit record %s", record)
+
+        scribe.submit(write)
+
+    def audit_flush() -> None:
+        scribe.submit(lambda: None).result()
+
+    app.state.audit_flush = audit_flush
+
+    def name_of(viewer: Viewer) -> str:
+        return viewer.email or viewer.sub
+
     # --- sessions: one per host ---------------------------------------------------------
     # "app" below is the name of a dashboard, or "admin" for the admin UI. Both are entered
     # the same way; they differ only in which groups may come in.
@@ -315,6 +348,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
             if session_viewer(request, app_name):  # e.g. a second tab: already signed in
                 return RedirectResponse(next_path, status_code=303)
             return message(request, 400, "Sign-in did not complete", str(e), ("/", "Try again"))
+        audit("session.opened", app_name, name_of(viewer))
         response = RedirectResponse(next_path, status_code=303)
         set_cookie(response, "session", auth.session(viewer, app_name), auth.session_seconds)
         drop_cookie(response, "pending")
@@ -346,7 +380,8 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         if groups is None:
             raise HTTPException(404, f"there is no dashboard called '{app_name}'")
         if not viewer.may_view(groups):
-            who = viewer.email or viewer.sub
+            who = name_of(viewer)
+            audit("sign-in.refused", app_name, who, groups=list(viewer.groups))
             return message(
                 request, 403, "Not for you, sorry",
                 f"You are signed in as {who}, and '{app_name}' is not shared with any group "
@@ -523,18 +558,23 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
             raise HTTPException(404, f"dashboard '{name}' not found")
         return spec
 
-    def register(text: str) -> DashboardSpec:
+    def register(text: str, by: str) -> DashboardSpec:
         """Save a dashboard.yaml. A running container is stopped so the next start uses it."""
         spec = contract.parse_dashboard(text, policy)
         if storage.get_dashboard_text(spec.name) != text:
             runner.prepare(job_for(spec))  # in AWS: its role, limited to its data locations
+            existed = spec.name in known["names"]
             storage.put_dashboard(spec.name, text)
             known["names"].add(spec.name)
             specs.pop(spec.name, None)
-            stop(spec.name, held=False)
+            audit(
+                "dashboard.changed" if existed else "dashboard.registered", spec.name, by,
+                image=spec.image, data=spec.data, groups=spec.access.groups,
+            )  # fmt: skip
+            stop(spec.name, held=False, why="its definition changed")
         return spec
 
-    def delete(name: str) -> None:
+    def delete(name: str, by: str) -> None:
         # The definition goes first, and all of it under the dashboard's lock: a visitor's
         # request that arrives meanwhile finds no dashboard, rather than starting a
         # container nothing would ever stop (see start()).
@@ -542,7 +582,8 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
             storage.delete_definition(name)
             known["names"].discard(name)
             specs.pop(name, None)
-            stop(name)
+            audit("dashboard.removed", name, by)
+            stop(name, why="the dashboard was removed")
             storage.delete_instance(name)
             runner.forget(name)
 
@@ -573,7 +614,14 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         entry["last"] = time.time()
         return entry
 
-    def stopped(inst: Instance, error: str | None = None, held: bool = False) -> Instance:
+    def stopped(
+        inst: Instance, error: str | None = None, held: bool = False, why: str = ""
+    ) -> Instance:
+        audit(
+            "container.stopped", inst.name, "dashyard",
+            why=why or ("it failed" if error else "stopped"),
+            instance=inst.instance_id,
+        )  # fmt: skip
         inst.status, inst.error, inst.held = "stopped", error, held
         inst.stopped_at = datetime.now(UTC)
         storage.put_instance(inst)
@@ -605,7 +653,9 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         state = runner.poll(inst.handle)
         if not state.running:
             if state.gone or state.exit_code == TIMEOUT_EXIT_CODE:
-                return stopped(inst)  # nothing wrong with it: the next visit starts it again
+                # Nothing wrong with it: the next visit starts it again.
+                gone = "its container was no longer there"
+                return stopped(inst, why=gone if state.gone else "its time limit was reached")
             error = f"the container exited (code {state.exit_code})"
             return stopped(inst, f"{error}\n{state.detail}".strip())
         if inst.name not in usage:
@@ -638,7 +688,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         with locks[name]:
             return refresh(storage.get_instance(name))
 
-    def start(spec: DashboardSpec) -> Instance:
+    def start(spec: DashboardSpec, by: str) -> Instance:
         with locks[spec.name]:
             current = refresh(storage.get_instance(spec.name))
             if current is not None and current.status != "stopped":
@@ -675,21 +725,24 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
             storage.put_instance(inst)
             if inst.status != "stopped":
                 touch(spec.name)
+                audit("container.started", spec.name, by, instance=inst.instance_id)
+            else:
+                audit("container.failed-to-start", spec.name, by, error=inst.error)
             return inst
 
-    def stop(name: str, held: bool = True) -> Instance | None:
+    def stop(name: str, held: bool = True, why: str = "") -> Instance | None:
         with locks[name]:
             inst = storage.get_instance(name)
             if inst is not None and inst.status != "stopped":
-                stopped(inst, held=held)
+                stopped(inst, held=held, why=why)
             return inst
 
-    def visit(spec: DashboardSpec) -> Instance:
+    def visit(spec: DashboardSpec, by: str) -> Instance:
         """Someone opened the dashboard: start it unless it is up, or stopped with an error."""
         with locks[spec.name]:
             inst = refresh(storage.get_instance(spec.name))
             if inst is None or (inst.status == "stopped" and not inst.error):
-                inst = start(spec)
+                inst = start(spec, f"a visit by {by}")
             if inst.status != "stopped":
                 touch(spec.name)
             return inst
@@ -726,11 +779,11 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
                         )
                     )
                     if not live and retry:
-                        start(spec)
+                        start(spec, "dashyard, because it is always_on")
                 elif live and used and not used["sockets"]:
                     last = max(used["last"], inst.last_used or 0)
                     if now - last > spec.idle_timeout_seconds:
-                        stopped(inst)
+                        stopped(inst, why="nobody had used it for its idle timeout")
                         idle.append(spec.name)
         return idle
 
@@ -776,12 +829,12 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         detail = "the dashboard failed to start" if failed else "the dashboard is starting"
         return JSONResponse({"detail": detail}, status_code=503, headers=headers)
 
-    async def target(spec: DashboardSpec) -> tuple[str | None, Instance | None]:
+    async def target(spec: DashboardSpec, by: str) -> tuple[str | None, Instance | None]:
         """Where to forward to (starting the container if need be), or the instance to wait on."""
         cached = routes.get(spec.name)
         if cached and cached[0] > time.time():
             return cached[1], None
-        inst = await run_in_threadpool(visit, spec)
+        inst = await run_in_threadpool(visit, spec, by)
         if inst.status != "running" or not inst.address:
             return None, inst
         routes[spec.name] = (time.time() + ROUTE_CACHE_SECONDS, inst.address)
@@ -811,10 +864,11 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
             )  # fmt: skip
         if path.startswith(INTERNAL):
             if path == f"{INTERNAL}start" and request.method == "POST":
-                await run_in_threadpool(start, spec)  # "try again" on the failure page
+                # "Try again" on the failure page.
+                await run_in_threadpool(start, spec, f"a retry by {name_of(viewer)}")
                 return RedirectResponse("/", status_code=303)
             raise HTTPException(404, "not found")
-        address, inst = await target(spec)
+        address, inst = await target(spec, name_of(viewer))
         if address is None:
             return waiting(request, spec, inst)
         touch(name)  # in use
@@ -840,7 +894,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
             await websocket.close(code=1008)  # policy violation: refused before it is opened
             return
         try:
-            address, _ = await target(spec)
+            address, _ = await target(spec, name_of(viewer))
         except HTTPException:
             address = None  # the dashboard was removed a moment ago
         if address is None:
@@ -882,8 +936,15 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
             text = body.decode()
             spec = contract.parse_dashboard(text, policy)
             if workflow is not None:
-                may_deploy(workflow, spec.name)
-            spec = register(text)
+                by = f"{workflow.get('repository')} at {workflow.get('ref')}"
+                try:
+                    may_deploy(workflow, spec.name)
+                except HTTPException as e:
+                    audit("deploy.refused", spec.name, by, reason=str(e.detail))
+                    raise
+            else:
+                by = name_of(request.state.viewer)
+            spec = register(text, by)
         except (ContractError, UnicodeDecodeError) as e:
             return invalid("dashboard.yaml", e)
         return view(spec, instance(spec.name))
@@ -925,7 +986,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
 
     pins_lock = threading.Lock()
 
-    def save_deployers(text: str) -> dict:
+    def save_deployers(text: str, by: str) -> dict:
         """Validate and save the allowlist. Pinned ids of entries no longer listed are
         forgotten, which is also how an administrator resets one."""
         parsed = contract.parse_deployers(text)
@@ -936,6 +997,12 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
             pins = storage.get_deployer_pins()
             kept = {k: v for k, v in pins.items() if k in listed}
             storage.put_deployers(text)
+            audit(
+                "deployers.changed",
+                None,
+                by,
+                allowed={n: [d.repository for d in e] for n, e in parsed.items()},
+            )
             if kept != pins:
                 storage.put_deployer_pins(kept)
         return parsed
@@ -945,9 +1012,11 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         return contract.parse_deployers(storage.get_deployers_text())
 
     @admin.put("/api/deployers")
-    def api_put_deployers(body: Annotated[bytes, Body(media_type="application/yaml")]):
+    def api_put_deployers(
+        request: Request, body: Annotated[bytes, Body(media_type="application/yaml")]
+    ):
         try:
-            return save_deployers(body.decode())
+            return save_deployers(body.decode(), name_of(request.state.viewer))
         except (ContractError, UnicodeDecodeError) as e:
             return invalid("allowlist", e)
 
@@ -960,9 +1029,22 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         return view(get_spec(name), instance(name))
 
     @admin.delete("/api/dashboards/{name}", status_code=204)
-    def api_delete(name: Name):
+    def api_delete(request: Request, name: Name):
         get_spec(name)
-        delete(name)
+        delete(name, name_of(request.state.viewer))
+
+    @admin.get("/api/dashboards/{name}/audit")
+    def api_audit(name: Name):
+        """Recent events of a dashboard, newest first. Also answers for one that has been
+        removed: its history outlives it."""
+        audit_flush()
+        return storage.list_audit(name)
+
+    @admin.get("/api/audit")
+    def api_system_audit():
+        """Recent events that belong to no one dashboard (the Deployers list)."""
+        audit_flush()
+        return storage.list_audit("_system")
 
     @admin.get("/api/dashboards/{name}/logs")
     def api_logs(name: Name):
@@ -970,14 +1052,14 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         return logs_of(name)
 
     @admin.post("/api/dashboards/{name}/start")
-    def api_start(name: Name):
+    def api_start(request: Request, name: Name):
         spec = get_spec(name)
-        return view(spec, start(spec))
+        return view(spec, start(spec, name_of(request.state.viewer)))
 
     @admin.post("/api/dashboards/{name}/stop")
-    def api_stop(name: Name):
+    def api_stop(request: Request, name: Name):
         spec = get_spec(name)
-        return view(spec, stop(name))
+        return view(spec, stop(name, why=f"stopped by {name_of(request.state.viewer)}"))
 
     # --- admin UI ---------------------------------------------------------------------
 
@@ -1014,7 +1096,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
     def ui_register(request: Request, body: Annotated[bytes, Body()]):
         text = form_field(body, "yaml")
         try:
-            spec = register(text)
+            spec = register(text, name_of(request.state.viewer))
         except ContractError as e:
             return page(
                 request, "register.html", 422, yaml_text=text, errors=e.errors, policy=policy
@@ -1029,7 +1111,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
     def ui_save_deployers(request: Request, body: Annotated[bytes, Body()]):
         text = form_field(body, "yaml")
         try:
-            save_deployers(text)
+            save_deployers(text, name_of(request.state.viewer))
         except ContractError as e:
             return page(request, "deployers.html", 422, yaml_text=text, errors=e.errors)
         return page(request, "deployers.html", yaml_text=text, saved=True)
@@ -1047,6 +1129,11 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
     def ui_state(request: Request, name: Name):
         return detail(request, name, instance(name), "_state.html")
 
+    @admin.get("/dashboards/{name}/activity", response_class=HTMLResponse)
+    def ui_activity(request: Request, name: Name):
+        audit_flush()
+        return page(request, "_activity.html", name=name, events=storage.list_audit(name))
+
     @admin.get("/dashboards/{name}/logs", response_class=HTMLResponse)
     def ui_logs(request: Request, name: Name):
         get_spec(name)
@@ -1054,17 +1141,19 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
 
     @admin.post("/dashboards/{name}/start", response_class=HTMLResponse)
     def ui_start(request: Request, name: Name):
-        return detail(request, name, start(get_spec(name)), "_state.html")
+        by = name_of(request.state.viewer)
+        return detail(request, name, start(get_spec(name), by), "_state.html")
 
     @admin.post("/dashboards/{name}/stop", response_class=HTMLResponse)
     def ui_stop(request: Request, name: Name):
         get_spec(name)
-        return detail(request, name, stop(name), "_state.html")
+        why = f"stopped by {name_of(request.state.viewer)}"
+        return detail(request, name, stop(name, why=why), "_state.html")
 
     @admin.post("/dashboards/{name}/delete")
-    def ui_delete(name: Name):
+    def ui_delete(request: Request, name: Name):
         get_spec(name)
-        delete(name)
+        delete(name, name_of(request.state.viewer))
         return RedirectResponse("/", status_code=303)
 
     app.include_router(admin)

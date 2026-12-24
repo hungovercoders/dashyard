@@ -76,6 +76,7 @@ class FakeApp:
 
         self.socket = socket.socket()
         self.socket.bind(("127.0.0.1", 0))
+        self.socket.listen()  # from this moment: a request made before the server is up waits
         self.port = self.socket.getsockname()[1]
         config = uvicorn.Config(app, log_level="error", lifespan="off")
         self.server = uvicorn.Server(config)
@@ -297,9 +298,16 @@ def storage(settings) -> Storage:
             f"AWS emulator not reachable at {settings.s3_endpoint_url} ({e}). Run `task emulator`."
         )
     yield storage
-    for obj in storage.s3.list_objects_v2(Bucket=storage.bucket).get("Contents", []):
-        storage.s3.delete_object(Bucket=storage.bucket, Key=obj["Key"])
-    storage.s3.delete_bucket(Bucket=storage.bucket)
+    # Audit records are written in the background, so one can land while this empties the
+    # bucket: empty it until it stays empty.
+    for _ in range(20):
+        for obj in storage.s3.list_objects_v2(Bucket=storage.bucket).get("Contents", []):
+            storage.s3.delete_object(Bucket=storage.bucket, Key=obj["Key"])
+        try:
+            storage.s3.delete_bucket(Bucket=storage.bucket)
+            break
+        except storage.s3.exceptions.ClientError:
+            time.sleep(0.1)
 
 
 @pytest.fixture
@@ -312,7 +320,9 @@ def runner() -> FakeRunner:
 
 @pytest.fixture
 def app(settings, storage, runner):
-    return create_app(settings, runner)
+    app = create_app(settings, runner)
+    yield app
+    app.state.audit_flush()
 
 
 @pytest.fixture
@@ -344,6 +354,15 @@ def admin(on, provider) -> TestClient:
 def browser(app, provider):
     """browser(groups=[...]) -> a Browser nobody has signed in with yet."""
     return lambda **who: Browser(app, provider, **who)
+
+
+@pytest.fixture
+def sales_ready(admin, on, runner):
+    """The 'sales' dashboard, registered and running."""
+    register(admin, dashboard_yaml("sales"))
+    on("sales").get("/")
+    assert on("sales").get("/").status_code == 200
+    return runner.app_for("sales")
 
 
 @pytest.fixture

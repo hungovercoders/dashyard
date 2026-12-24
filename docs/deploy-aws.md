@@ -60,7 +60,7 @@ alias) to the `LoadBalancerDnsName` output. The stack does not manage DNS.
 
 | | |
 | --- | --- |
-| S3 bucket | dashyard's own state. Retained if the stack is destroyed. |
+| S3 bucket | dashyard's own state, and its audit log (kept one year). Retained if the stack is destroyed. |
 | ECR repository | For dashboard images. Retained. |
 | VPC | Two public subnets. No NAT gateway. |
 | ECS cluster | Fargate. |

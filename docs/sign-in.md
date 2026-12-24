@@ -110,6 +110,28 @@ script on one dashboard could plant a cookie for the parent domain; use HTTPS fo
 anything real. And dashyard does not rewrite the pages a container serves, so a
 dashboard can still link or redirect you anywhere.
 
+## What is recorded
+
+dashyard keeps an audit log in its own bucket, one small object per event under
+`audit/<dashboard>/`:
+
+| Event | Recorded when |
+| --- | --- |
+| `session.opened` | someone is let in to a dashboard (once per session, not per request) |
+| `sign-in.refused` | someone signed in but is in none of the dashboard's groups |
+| `dashboard.registered`, `dashboard.changed`, `dashboard.removed` | by an administrator or a deploying repository |
+| `deploy.refused` | a GitHub repository tried to deploy a dashboard it is not allowed to |
+| `container.started`, `container.stopped`, `container.failed-to-start` | with who or what caused it: a visit, an administrator, the idle timeout, a failure |
+| `deployers.changed` | the Deployers list was saved (under `audit/_system/`) |
+
+Each record says when, who (an email address, or `owner/repo at ref`) and which
+dashboard. Records never hold tokens, cookies or `env` values. A dashboard's recent
+events are on its admin page and at `GET /api/dashboards/<name>/audit`; they outlive the
+dashboard. In AWS they are kept for a year.
+
+Records are written in the background, so a failure to write one never fails the request
+that caused it; it is logged instead.
+
 ## Telling the container who is looking
 
 Every forwarded request carries `X-Dashyard-Viewer`: a JWT signed by dashyard (ES256)

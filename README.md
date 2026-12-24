@@ -75,6 +75,8 @@ One small FastAPI app. The `Host` header decides which part of it answers:
   dashboard's pages make to another.
 - **Each dashboard reads only its own data.** In AWS it runs with an IAM role of its own
   that can read its declared S3 locations and nothing else.
+- **What happens is written down.** Sign-ins, refusals, registrations, deploys, and
+  every container start and stop go to an audit log in the same bucket.
 - **The deployment decides what is allowed at all.** Set at deploy time: which buckets
   any dashboard may read, which registries images may come from, and whether images must
   be named by digest (in AWS they must, by default). Nobody can register a dashboard

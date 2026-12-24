@@ -1,0 +1,15 @@
+<div id="activity" class="card scroll">
+  {% if events %}
+  <table>
+    <tr><th>When (UTC)</th><th>What</th><th>Who</th><th></th></tr>
+    {% for e in events %}
+    <tr>
+      <td class="mono">{{ e.at[:19] | replace("T", " ") }}</td>
+      <td>{{ e.event }}</td>
+      <td>{{ e.who }}</td>
+      <td>{{ e.why or e.reason or e.error or e.image or "" }}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% else %}<div class="empty">Nothing has happened to it yet.</div>{% endif %}
+</div>

@@ -81,6 +81,17 @@ def test_the_stack_has_what_dashyard_needs(template):
     assert not any("SECRET" in name for name in environment)  # no secrets in the template
 
 
+def test_the_audit_log_is_kept_a_year(template):
+    template.has_resource_properties(
+        "AWS::S3::Bucket",
+        {
+            "LifecycleConfiguration": {
+                "Rules": [{"Prefix": "audit/", "ExpirationInDays": 365, "Status": "Enabled"}]
+            }
+        },
+    )
+
+
 def test_dashboard_tasks_accept_connections_from_dashyard_only(template):
     groups = template.find_resources("AWS::EC2::SecurityGroup")
     dashboards = next(

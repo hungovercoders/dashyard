@@ -103,6 +103,8 @@ class DashyardStack(Stack):
             encryption=s3.BucketEncryption.S3_MANAGED,
             enforce_ssl=True,
             removal_policy=RemovalPolicy.RETAIN,
+            # The audit log (who viewed, registered, changed or deployed what) is kept a year.
+            lifecycle_rules=[s3.LifecycleRule(prefix="audit/", expiration=Duration.days(365))],
         )
         repo = ecr.Repository(self, "Dashboards", removal_policy=RemovalPolicy.RETAIN)
         registries = [r.strip() for r in (image_registries or "").split(",") if r.strip()]

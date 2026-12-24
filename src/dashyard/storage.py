@@ -116,6 +116,26 @@ class Storage:
     def put_deployer_pins(self, pins: dict[str, str]) -> None:
         self._put("system/deployer-pins.json", json.dumps(pins), "application/json")
 
+    # the audit log: one small object per event, never changed afterwards
+
+    def put_audit(self, record: dict) -> None:
+        scope = record.get("dashboard") or "_system"
+        stamp = record["at"].replace("-", "").replace(":", "")
+        key = f"audit/{scope}/{stamp}-{secrets.token_hex(3)}.json"
+        self._put(key, json.dumps(record), "application/json")
+
+    def list_audit(self, scope: str, limit: int = 25) -> list[dict]:
+        """The most recent events of a dashboard (or ``_system``), newest first."""
+        keys = [
+            obj["Key"]
+            for page in self.s3.get_paginator("list_objects_v2").paginate(
+                Bucket=self.bucket, Prefix=f"audit/{scope}/"
+            )
+            for obj in page.get("Contents", [])
+        ]
+        recent = sorted(keys)[-limit:]
+        return [json.loads(text) for key in reversed(recent) if (text := self._get(key))]
+
     # instances
 
     def put_instance(self, instance: contract.Instance) -> None:
