@@ -327,6 +327,33 @@ DASHYARD_TOKEN=... uv run dashyard deploy dashboard.yaml --url https://admin.das
 `docker push` prints the digest, and so does
 `docker inspect --format '{{index .RepoDigests 0}}' <image>` after a push.
 
+## Upgrading
+
+Deploy the new release over the old one (`task deploy`, or update the stack). ECS starts
+the new dashyard task, waits for it to be healthy, then stops the old one.
+
+- **Registrations, pins, usage and the audit log are kept.** They are objects in the
+  state bucket, which the stack retains.
+- **People stay signed in.** The secret that signs sessions is in the bucket too.
+- **Running dashboards keep running.** Their containers are not dashyard's task. Open
+  WebSockets through the old task drop when it stops, and browsers reconnect.
+- **The stored format is versioned.** At start dashyard checks a marker in the bucket
+  (`system/format.json`). Older state is brought up to date first, one step at a time,
+  safely if two tasks start together or one dies half-way. Releases that change the
+  format say so in the changelog.
+- **Rolling back.** To a release with the same format: just deploy it. To one from
+  before a format change: that older dashyard refuses to start and says why, rather than
+  misread newer records. Put the bucket back first; the stack keeps earlier versions of
+  every object for 30 days.
+- **While old and new run side by side** (a few minutes), the old one ignores fields it
+  does not know in instance and usage records. A dashboard *definition* using a field
+  only the new release understands cannot be read by the old task, so register such
+  definitions once the deploy has finished.
+
+**Status:** the format check, migrations and old-beside-new reading are tested against
+the emulator. No upgrade has been done on a real deployment, and there has been no
+format change yet, so no real migration has run.
+
 ## Cost and clean-up
 
 Idle, the stack is one small Fargate task and one load balancer. Dashboards cost Fargate

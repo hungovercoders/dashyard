@@ -13,6 +13,7 @@ issues it only after checking the person's groups against the dashboard's ``acce
 """
 
 import asyncio
+import importlib.metadata
 import logging
 import secrets
 import threading
@@ -32,6 +33,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.templating import Jinja2Templates
 
 from . import contract, proxy
+from . import storage as storage_module
 from .auth import VIEWER_HEADER, Auth, AuthError, Viewer
 from .config import Settings
 from .contract import ContractError, DashboardSpec, Instance
@@ -64,6 +66,10 @@ SPEC_CACHE_SIZE = 1024
 # How long a dashboard may stay claimed by a process that has not launched its container
 # yet, before the claim is taken to be abandoned.
 CLAIM_SECONDS = 300
+try:
+    RELEASE = importlib.metadata.version("dashyard")
+except importlib.metadata.PackageNotFoundError:  # run from a checkout that is not installed
+    RELEASE = "unknown"
 USAGE_EVENTS = ("session.opened", "container.started", "container.stopped")
 ENDED_CACHE_SECONDS = 30  # how long "sign this person out everywhere" takes to bite
 LOG_LINES = 200  # how much of a container's output the admin UI shows
@@ -187,6 +193,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
     templates = Jinja2Templates(directory=FsPath(__file__).parent / "templates")
     if not settings.is_aws:
         storage.ensure_bucket()
+    storage.check_format(RELEASE)  # refuses to start on state from a newer dashyard
     auth = Auth(settings, settings.session_secret or storage.secret())
     policy = contract.Policy(
         state_bucket=settings.bucket,
@@ -251,7 +258,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
 
     @app.get("/healthz")
     def healthz():
-        return {"ok": True}
+        return {"ok": True}  # open to anyone, so it does not say which release this is
 
     # --- the audit log -------------------------------------------------------------------
     # Who did what, as one small object per event in dashyard's bucket. Written from a
@@ -1214,6 +1221,10 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
             return save_deployers(body.decode(), name_of(request.state.viewer))
         except (ContractError, UnicodeDecodeError) as e:
             return invalid("allowlist", e)
+
+    @admin.get("/api/version")
+    def api_version():
+        return {"version": RELEASE, "state_format": storage_module.STATE_FORMAT}
 
     @admin.get("/api/dashboards")
     def api_dashboards():

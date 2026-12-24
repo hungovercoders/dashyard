@@ -18,7 +18,8 @@ from botocore.exceptions import ClientError
 from dashyard.config import Settings
 from dashyard.runner import NO_TIMEOUT, TIMEOUT_EXIT_CODE, FargateRunner, Job, data_policy
 
-sys.path.insert(0, str(Path(__file__).parent.parent / "infra"))
+ROOT = Path(__file__).parent.parent
+sys.path.insert(0, str(ROOT / "infra"))
 from stack import DashyardStack, StackConfigError  # noqa: E402
 
 CONFIG = {
@@ -84,12 +85,28 @@ def test_the_stack_has_what_dashyard_needs(template):
     )  # no secrets in the template
 
 
+def test_the_state_bucket_keeps_earlier_versions_for_a_month(template):
+    template.has_resource_properties(
+        "AWS::S3::Bucket",
+        {
+            "VersioningConfiguration": {"Status": "Enabled"},
+            "LifecycleConfiguration": {
+                "Rules": Match.array_with(
+                    [{"NoncurrentVersionExpiration": {"NoncurrentDays": 30}, "Status": "Enabled"}]
+                )
+            },
+        },
+    )
+
+
 def test_the_audit_log_is_kept_a_year(template):
     template.has_resource_properties(
         "AWS::S3::Bucket",
         {
             "LifecycleConfiguration": {
-                "Rules": [{"Prefix": "audit/", "ExpirationInDays": 365, "Status": "Enabled"}]
+                "Rules": Match.array_with(
+                    [{"Prefix": "audit/", "ExpirationInDays": 365, "Status": "Enabled"}]
+                )
             }
         },
     )
@@ -882,3 +899,25 @@ def test_tasks_in_private_subnets_get_no_public_address(fargate):
     fargate.start(JOB, "i-1", {})
     network = fargate.ecs.ran[0]["networkConfiguration"]["awsvpcConfiguration"]
     assert network["assignPublicIp"] == "DISABLED"
+
+
+# --- docs/security.md says what the stack really creates --------------------------------
+
+
+def test_the_security_page_lists_the_roles_the_stack_creates_and_real_tests():
+    import re
+
+    page = (ROOT / "docs" / "security.md").read_text()
+    everything = _stack(
+        oidc_issuer=None, oidc_client_id=None, cognito="true",
+        github_repositories="my-org/sales", secrets_prefix="dashyard/",
+    )  # fmt: skip
+    created = {re.sub(r"[0-9A-F]{8}$", "", k) for k in everything.find_resources("AWS::IAM::Role")}
+    section = page.split("## IAM roles the stack creates")[1].split("\n## ")[0]
+    listed = set(re.findall(r"^\| `(\w+)` \|", section, re.M))
+    assert listed == created  # a role added to the stack must be explained there
+
+    referenced = re.findall(r"`(tests/\w+\.py)::(\w+)`", page)
+    assert len(referenced) > 15
+    for file, test in referenced:
+        assert f"def {test}(" in (ROOT / file).read_text(), f"{file}::{test}"

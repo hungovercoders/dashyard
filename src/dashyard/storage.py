@@ -24,6 +24,21 @@ def _digest(person: str) -> str:
     return hashlib.sha256(person.encode()).hexdigest()
 
 
+# The format of what dashyard keeps in its bucket. Raise it, and add a migration below, in
+# any release that changes stored records so that the release before could not read them.
+STATE_FORMAT = 1
+FORMAT_KEY = "system/format.json"
+
+# format N -> a function that brings a bucket from format N to N+1. Each is given the
+# Storage, must be safe to run twice (two dashyards may start at once, or one may die
+# half-way), and must leave records the previous release wrote readable until it is done.
+MIGRATIONS: dict[int, object] = {}
+
+
+class StateTooNew(RuntimeError):
+    """The bucket was written by a newer dashyard than this one."""
+
+
 class Conflict(Exception):
     """The object was changed by someone else since it was read."""
 
@@ -101,6 +116,37 @@ class Storage:
             except Conflict:
                 continue
         raise Conflict(key)
+
+    def check_format(self, release: str = "") -> int:
+        """Make sure this dashyard can read what is in the bucket, bringing older state up
+        to date first. Called once at start, before anything else is read.
+
+        A bucket with no marker is a new one, or one from before there was a marker: both
+        are format 1. Returns the format the bucket was found in."""
+        found = json.loads(self._get(FORMAT_KEY) or '{"format": 1}')["format"]
+        if found > STATE_FORMAT:
+            raise StateTooNew(
+                f"the state in bucket '{self.bucket}' is in format {found}, written by a newer "
+                f"dashyard; this one reads up to format {STATE_FORMAT}. Deploy the newer "
+                "release again. Rolling back past a format change needs the bucket restored "
+                "to how it was before the upgrade (in AWS it keeps earlier versions for 30 days)"
+            )
+        for step in range(found, STATE_FORMAT):
+            MIGRATIONS[step](self)
+
+            def advance(text: str, step=step) -> str | None:
+                if json.loads(text)["format"] > step:
+                    return None  # another dashyard, starting at the same time, recorded it
+                return json.dumps({"format": step + 1, "release": release})
+
+            self._update(FORMAT_KEY, "application/json", advance, '{"format": 1}')
+        if self._get(FORMAT_KEY) is None:
+            try:
+                marker = json.dumps({"format": STATE_FORMAT, "release": release})
+                self._put(FORMAT_KEY, marker, "application/json", create_only=True)
+            except Conflict:
+                pass  # another dashyard wrote it first
+        return found
 
     def secret(self) -> str:
         """The secret that signs dashyard's cookies: made once, then kept in the bucket, so

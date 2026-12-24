@@ -163,8 +163,14 @@ class DashyardStack(Stack):
             encryption=s3.BucketEncryption.S3_MANAGED,
             enforce_ssl=True,
             removal_policy=RemovalPolicy.RETAIN,
-            # The audit log (who viewed, registered, changed or deployed what) is kept a year.
-            lifecycle_rules=[s3.LifecycleRule(prefix="audit/", expiration=Duration.days(365))],
+            # Earlier versions of every object are kept 30 days: enough to put the state
+            # back as it was before an upgrade that went wrong.
+            versioned=True,
+            lifecycle_rules=[
+                # The audit log (who viewed, registered, changed or deployed what): a year.
+                s3.LifecycleRule(prefix="audit/", expiration=Duration.days(365)),
+                s3.LifecycleRule(noncurrent_version_expiration=Duration.days(30)),
+            ],
         )
         repo = ecr.Repository(self, "Dashboards", removal_policy=RemovalPolicy.RETAIN)
         cluster = ecs.Cluster(self, "Cluster", vpc=vpc)
