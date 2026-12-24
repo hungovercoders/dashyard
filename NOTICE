@@ -1,0 +1,7 @@
+dashyard
+Copyright 2026 hungovercoders
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product bundles htmx 2.0.4 (src/dashyard/static/htmx.min.js),
+Copyright Big Sky Software, distributed under the Zero-Clause BSD licence.

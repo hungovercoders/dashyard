@@ -2,6 +2,8 @@
 name = "dashyard"
 version = "0.1.0"
 description = "Hosts bring-your-own dashboard containers against bring-your-own data in S3"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "anyio>=4",
