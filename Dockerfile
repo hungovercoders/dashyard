@@ -5,6 +5,7 @@ RUN pip install --no-cache-dir uv
 WORKDIR /app
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-group infra --no-install-project
+COPY LICENSE NOTICE ./
 COPY src ./src
 RUN uv sync --frozen --no-dev --no-group infra
 RUN useradd --create-home dashyard

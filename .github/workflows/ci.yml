@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call: # the release workflow runs these first
   # The AWS Emulator is installed from AWS's "latest" package, which has no versioned
   # address to pin and changes often. It has changed behaviour under the tests once
   # already. Running daily means such a change shows up here, on main, rather than in
