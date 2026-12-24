@@ -1,0 +1,11 @@
+<div id="logs" class="card">
+  <div class="facts">
+    <div><dt>Output of</dt><dd>{{ logs.of }}</dd></div>
+    <div class="actions">
+      <button class="quiet" hx-get="/dashboards/{{ name }}/logs" hx-target="#logs" hx-swap="outerHTML">Refresh</button>
+    </div>
+  </div>
+  {% if logs.problem %}<div class="errors" role="alert">{{ logs.problem }}</div>
+  {% elif logs.text %}<pre class="logs">{{ logs.text }}</pre>
+  {% else %}<div class="empty">Nothing has been written yet.</div>{% endif %}
+</div>

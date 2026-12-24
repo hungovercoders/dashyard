@@ -68,7 +68,7 @@ alias) to the `LoadBalancerDnsName` output. The stack does not manage DNS.
 | Task template | Copied for each dashboard, with its image, port, size and role. Includes a sidecar that stops a task after 12 hours as a backstop (not for `always_on`). |
 | Security groups | Dashboard tasks accept connections from dashyard's tasks only. No address range is allowed in. |
 | Permissions boundary | The most any dashboard's role can be allowed: read-only S3, in the buckets you named, never dashyard's bucket. |
-| Log group | Dashboard containers' output, kept one month. |
+| Log group | Dashboard containers' output, kept one month. dashyard may read it (and no other log group) to show a dashboard's output on its admin page. |
 
 ## How a dashboard gets its S3 access
 

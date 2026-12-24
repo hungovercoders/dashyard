@@ -247,6 +247,7 @@ class DashyardStack(Stack):
                         dashboard_security_group.security_group_id
                     ),
                     "DASHYARD_DASHBOARD_BOUNDARY_ARN": boundary.managed_policy_arn,
+                    "DASHYARD_DASHBOARD_LOG_GROUP": dashboard_logs.log_group_name,
                 },
             ),
         )
@@ -261,6 +262,13 @@ class DashyardStack(Stack):
         # dashboards' roles. It has no access to any dashboard's data.
         role = service.task_definition.task_role
         state.grant_read_write(role)
+        # To show a dashboard's output on its admin page: read, and only this log group.
+        role.add_to_principal_policy(
+            iam.PolicyStatement(
+                actions=["logs:GetLogEvents"],
+                resources=[f"{dashboard_logs.log_group_arn}:*"],
+            )
+        )
         role.add_to_principal_policy(
             iam.PolicyStatement(
                 actions=["ecs:RegisterTaskDefinition", "ecs:DescribeTaskDefinition"],

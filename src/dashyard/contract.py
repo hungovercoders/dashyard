@@ -332,5 +332,9 @@ def dashboard_key(name: str) -> str:
     return f"{DASHBOARDS_PREFIX}{name}/dashboard.yaml"
 
 
+def log_key(name: str) -> str:
+    return f"{DASHBOARDS_PREFIX}{name}/last.log"
+
+
 def instance_key(name: str) -> str:
     return f"{DASHBOARDS_PREFIX}{name}/instance.json"

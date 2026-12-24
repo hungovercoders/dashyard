@@ -166,7 +166,8 @@ For Streamlit that is `--server.enableCORS false --server.enableXsrfProtection f
   15 seconds.
 - **Wake on open.** Opening the address of a stopped dashboard starts it.
 - **Failures.** If the container exits, or never answers, the dashboard is `stopped` with
-  an error that is shown on its admin page. Visitors see a short page with a "Try again"
+  an error that is shown on its admin page, along with the last 200 lines the container
+  wrote (also for a running one). That output is for administrators only. Visitors see a short page with a "Try again"
   button rather than the logs. A failed dashboard is not restarted just because someone
   reloads the page.
 - **`always_on`.** dashyard starts it without waiting for a visitor, never stops it for

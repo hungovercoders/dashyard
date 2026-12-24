@@ -73,6 +73,8 @@ class Settings:
     dashboard_security_group: str = field(
         default_factory=lambda: _env("DASHYARD_DASHBOARD_SECURITY_GROUP")
     )
+    # Where dashboard containers' output goes (CloudWatch Logs), for the admin UI to read.
+    dashboard_log_group: str = field(default_factory=lambda: _env("DASHYARD_DASHBOARD_LOG_GROUP"))
     # Every dashboard's role is created with this permissions boundary.
     dashboard_boundary_arn: str = field(
         default_factory=lambda: _env("DASHYARD_DASHBOARD_BOUNDARY_ARN")

@@ -114,8 +114,7 @@ v0 leaves these out on purpose:
 - **Custom domains per dashboard.** Addresses are always `<name>.<apps domain>`.
 - **Usage metering.**
 
-Also not there: a logs view in the admin UI (use `docker logs` locally, CloudWatch in
-AWS), a confidential OIDC client (use a public client with PKCE), and signing people out
+Also not there: a confidential OIDC client (use a public client with PKCE), and signing people out
 of every dashboard at once.
 
 ## Status

@@ -57,6 +57,10 @@ class Runner(Protocol):
     def stop(self, handle: str) -> None:
         """Stop the container now and forget it. Harmless if it has already gone."""
 
+    def logs(self, handle: str, lines: int = 200) -> str:
+        """The last ``lines`` lines the container wrote, oldest first. Empty if there are
+        none (yet), or if the runner no longer has them."""
+
     def prepare(self, job: Job) -> None:
         """Called when a dashboard is registered or changed, before it is ever started:
         set up whatever limits it to its data locations."""
@@ -176,6 +180,12 @@ class DockerRunner:
             detail = f"out of memory\n{detail}".strip()
         return RunState(False, code, detail)
 
+    def logs(self, handle: str, lines: int = 200) -> str:
+        proc = subprocess.run(
+            ["docker", "logs", "--tail", str(lines), handle], capture_output=True, text=True
+        )
+        return (proc.stdout + proc.stderr).strip() if proc.returncode == 0 else ""
+
     def address(self, handle: str, port: int) -> str | None:
         proc = subprocess.run(
             ["docker", "port", f"{handle}-net", f"{port}/tcp"], capture_output=True, text=True
@@ -245,10 +255,11 @@ class FargateRunner:
     ROLE_PATH = "/dashyard/"
     POLICY_NAME = "data"
 
-    def __init__(self, settings: Settings, ecs=None, iam=None):
+    def __init__(self, settings: Settings, ecs=None, iam=None, cloudwatch=None):
         self.settings = settings
         self.ecs = ecs or boto3.client("ecs", region_name=settings.region)
         self.iam = iam or boto3.client("iam", region_name=settings.region)
+        self.cloudwatch = cloudwatch or boto3.client("logs", region_name=settings.region)
 
     def _role_name(self, name: str) -> str:
         return f"dashyard-{name}"
@@ -385,6 +396,21 @@ class FargateRunner:
         reasons = [task.get("stoppedReason", "")]
         reasons += [c.get("reason", "") for c in task["containers"] if c["name"] == "dashboard"]
         return RunState(False, codes.get("dashboard"), "\n".join(r for r in reasons if r))
+
+    def logs(self, handle: str, lines: int = 200) -> str:
+        # The template task definition logs the dashboard container to the stack's log
+        # group, one stream per task: <prefix>/<container name>/<task id>.
+        stream = f"dashboard/dashboard/{handle.rsplit('/', 1)[-1]}"
+        try:
+            events = self.cloudwatch.get_log_events(
+                logGroupName=self.settings.dashboard_log_group,
+                logStreamName=stream,
+                limit=lines,
+                startFromHead=False,
+            )["events"]
+        except self.cloudwatch.exceptions.ResourceNotFoundException:
+            return ""  # nothing written yet, or the stream has expired
+        return "\n".join(e["message"].rstrip("\n") for e in events)
 
     def address(self, handle: str, port: int) -> str | None:
         task = self._task(handle)

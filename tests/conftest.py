@@ -96,6 +96,8 @@ class FakeRunner:
         self.apps: dict[str, FakeApp] = {}
         self.app_ready = True
         self.fail_start: str | None = None
+        self.output: dict[str, list[str]] = {}  # handle -> the lines its container wrote
+        self.fail_logs: str | None = None
 
     def prepare(self, job):
         self.prepared.append(job)
@@ -118,7 +120,13 @@ class FakeRunner:
         app = self.apps.get(handle)
         return f"127.0.0.1:{app.port}" if app and self.app_ready else None
 
+    def logs(self, handle, lines=200):
+        if self.fail_logs:
+            raise RuntimeError(self.fail_logs)
+        return "\n".join(self.output.get(handle, [])[-lines:])
+
     def stop(self, handle):
+        self.output.pop(handle, None)  # as with Docker: its output goes when it does
         app = self.apps.pop(handle, None)
         if app:
             app.close()

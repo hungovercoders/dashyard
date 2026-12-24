@@ -90,7 +90,16 @@ class Storage:
         self.s3.delete_object(Bucket=self.bucket, Key=contract.dashboard_key(name))
 
     def delete_instance(self, name: str) -> None:
-        self.s3.delete_object(Bucket=self.bucket, Key=contract.instance_key(name))
+        for key in (contract.instance_key(name), contract.log_key(name)):
+            self.s3.delete_object(Bucket=self.bucket, Key=key)
+
+    # the last output of a dashboard's previous container, kept when it stops
+
+    def put_log(self, name: str, text: str) -> None:
+        self._put(contract.log_key(name), text, "text/plain")
+
+    def get_log(self, name: str) -> str:
+        return self._get(contract.log_key(name)) or ""
 
     # which GitHub repository may deploy which dashboard (YAML, as saved)
 

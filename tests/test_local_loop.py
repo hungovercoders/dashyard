@@ -285,3 +285,56 @@ def test_the_admin_ui_and_api_exist_only_on_the_admin_host(admin, on, app):
     assert on("").get("/_gateway/sales/").status_code == 404
     assert on("evil.example").get("/").status_code == 404
     assert on("").get("/healthz").json() == {"ok": True}
+
+
+def test_the_admin_sees_a_containers_output_while_it_runs_and_after_it_stops(admin, on, runner):
+    register(admin, dashboard_yaml())
+    assert admin.get("/api/dashboards/sales/logs").json()["text"] == ""  # never ran
+    sales = on("sales")
+    sales.get("/")
+    handle = runner.started[0]["instance_id"]
+    runner.output[handle] = [f"line {i}" for i in range(300)]
+    running = admin.get("/api/dashboards/sales/logs").json()
+    assert running["of"] == "the running container"
+    assert running["text"].splitlines()[0] == "line 100" and running["text"].endswith("line 299")
+
+    runner.output[handle].append("Traceback: it all went wrong")
+    runner.states[handle] = RunState(False, 1, "boom")
+    sales.get("/")  # notices it has died, and stops it (which is when Docker forgets its output)
+    assert handle not in runner.output
+    after = admin.get("/api/dashboards/sales/logs").json()
+    assert after["of"] == "the last container that stopped"
+    assert after["text"].endswith("Traceback: it all went wrong")
+
+    admin.delete("/api/dashboards/sales")
+    register(admin, dashboard_yaml())
+    assert admin.get("/api/dashboards/sales/logs").json()["text"] == ""  # not the old one's
+
+
+def test_logs_are_for_administrators_and_never_on_the_viewers_page(admin, on, runner):
+    register(admin, dashboard_yaml())
+    sales = on("sales")
+    sales.get("/")
+    runner.output[runner.started[0]["instance_id"]] = ["customer 4411 owes 9000"]
+    ui = on("admin", groups=["admins"])
+    assert 'hx-get="/dashboards/sales/logs"' in ui.get("/dashboards/sales").text
+    assert "customer 4411 owes 9000" in ui.get("/dashboards/sales/logs").text
+    assert "<script" not in ui.get("/dashboards/sales/logs").text  # a fragment, escaped
+    for client in (on("admin", groups=["analysts"]), on("admin", signed_in=False)):
+        assert client.get("/api/dashboards/sales/logs").status_code in (401, 403)
+        assert client.get("/dashboards/sales/logs").status_code in (401, 403)
+    assert sales.get("/_dashyard/logs").status_code == 404  # no such thing on a dashboard's host
+    assert (
+        "customer 4411" not in sales.get("/dashboards/sales/logs").text
+    )  # that is the container's path
+
+
+def test_logs_that_cannot_be_read_are_reported_not_fatal(admin, on, runner):
+    register(admin, dashboard_yaml())
+    on("sales").get("/")
+    runner.fail_logs = "the log stream has expired"
+    assert "expired" in admin.get("/api/dashboards/sales/logs").json()["problem"]
+    ui = on("admin", groups=["admins"])
+    assert "could not read the logs" in ui.get("/dashboards/sales/logs").text
+    assert admin.post("/api/dashboards/sales/stop").json()["status"] == "stopped"  # still stops
+    assert not runner.apps

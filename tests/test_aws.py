@@ -339,16 +339,33 @@ class FakeEcs:
         self.stopped.append(task)
 
 
+class FakeLogs:
+    class exceptions:  # noqa: N801
+        class ResourceNotFoundException(Exception):
+            pass
+
+    def __init__(self):
+        self.streams: dict[tuple[str, str], list[str]] = {}
+        self.asked: list[dict] = []
+
+    def get_log_events(self, **kwargs):
+        self.asked.append(kwargs)
+        key = (kwargs["logGroupName"], kwargs["logStreamName"])
+        if key not in self.streams:
+            raise self.exceptions.ResourceNotFoundException()
+        return {"events": [{"message": m} for m in self.streams[key][-kwargs["limit"] :]]}
+
+
 @pytest.fixture
 def fargate(monkeypatch):
     settings = Settings(
         mode="aws", oidc_issuer="https://id.example.com", oidc_client_id="dashyard",
         account_id="111122223333", ecs_cluster="cluster", task_template="template",
         subnets="subnet-a,subnet-b", dashboard_security_group="sg-dashboards",
-        dashboard_boundary_arn=BOUNDARY,
+        dashboard_boundary_arn=BOUNDARY, dashboard_log_group="/dashyard/dashboards",
     )  # fmt: skip
     monkeypatch.setattr("dashyard.runner.time.sleep", lambda _: None)
-    return FargateRunner(settings, ecs=FakeEcs(), iam=FakeIam())
+    return FargateRunner(settings, ecs=FakeEcs(), iam=FakeIam(), cloudwatch=FakeLogs())
 
 
 JOB = Job(
@@ -437,6 +454,24 @@ def test_address_poll_and_stop(fargate):
     fargate.stop(handle)
     assert fargate.ecs.stopped == [handle]
     assert fargate.poll("arn:task/unknown").gone
+
+
+def test_logs_come_from_the_tasks_own_stream(fargate):
+    handle = "arn:aws:ecs:eu-west-1:111122223333:task/cluster/0123456789abcdef"
+    assert fargate.logs(handle) == ""  # nothing written yet: not an error
+    stream = ("/dashyard/dashboards", "dashboard/dashboard/0123456789abcdef")
+    fargate.cloudwatch.streams[stream] = [f"line {i}\n" for i in range(10)]
+    assert fargate.logs(handle, lines=3) == "line 7\nline 8\nline 9"
+    asked = fargate.cloudwatch.asked[-1]
+    assert (asked["limit"], asked["startFromHead"]) == (3, False)
+
+
+def test_dashyard_may_read_the_dashboards_log_group_and_no_other(template):
+    statements = _statements(template, "DashyardTaskDefTaskRole")
+    logs = [s for s in statements if "logs:GetLogEvents" in json.dumps(s["Action"])]
+    assert len(logs) == 1 and logs[0]["Action"] == "logs:GetLogEvents"
+    assert "DashboardLogs" in json.dumps(logs[0]["Resource"]) and logs[0]["Resource"] != "*"
+    assert "DashboardLogs" in json.dumps(_environment(template)["DASHYARD_DASHBOARD_LOG_GROUP"])
 
 
 def test_the_app_prepares_on_register_and_forgets_on_delete(admin, runner):

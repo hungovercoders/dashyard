@@ -60,6 +60,8 @@ SWEEP_SECONDS = 15  # how often idle dashboards are looked for
 ROUTE_CACHE_SECONDS = 15
 SPEC_CACHE_SECONDS = 5
 SPEC_CACHE_SIZE = 1024
+LOG_LINES = 200  # how much of a container's output the admin UI shows
+LOG_BYTES = 64 * 1024  # and how much of it is kept when the container stops
 RESTART_BACKOFF_SECONDS = 60  # before an always_on dashboard that failed is tried again
 ALL_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
 # dashyard's cookies. Over HTTPS they carry the __Host- prefix, which browsers only accept
@@ -578,8 +580,23 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         routes.pop(inst.name, None)
         usage.pop(inst.name, None)
         if inst.handle:
+            try:  # keep what it last said: locally its output goes when the container does
+                storage.put_log(inst.name, runner.logs(inst.handle, LOG_LINES)[-LOG_BYTES:])
+            except Exception:  # noqa: BLE001 - logs are a convenience; stopping is not
+                log.exception("could not keep the logs of %s", inst.name)
             runner.stop(inst.handle)
         return inst
+
+    def logs_of(name: str) -> dict:
+        """The recent output of a dashboard's container: the running one, or else the last
+        one that stopped. For administrators only: it can contain data."""
+        inst = storage.get_instance(name)
+        try:
+            if inst is not None and inst.status != "stopped" and inst.handle:
+                return {"of": "the running container", "text": runner.logs(inst.handle, LOG_LINES)}
+            return {"of": "the last container that stopped", "text": storage.get_log(name)}
+        except Exception as e:  # noqa: BLE001 - say so on the page rather than fail it
+            return {"of": "the container", "text": "", "problem": f"could not read the logs: {e}"}
 
     def refresh(inst: Instance | None) -> Instance | None:
         """Bring an instance record up to date with what its container is doing."""
@@ -947,6 +964,11 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         get_spec(name)
         delete(name)
 
+    @admin.get("/api/dashboards/{name}/logs")
+    def api_logs(name: Name):
+        get_spec(name)
+        return logs_of(name)
+
     @admin.post("/api/dashboards/{name}/start")
     def api_start(name: Name):
         spec = get_spec(name)
@@ -1024,6 +1046,11 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
     @admin.get("/dashboards/{name}/state", response_class=HTMLResponse)
     def ui_state(request: Request, name: Name):
         return detail(request, name, instance(name), "_state.html")
+
+    @admin.get("/dashboards/{name}/logs", response_class=HTMLResponse)
+    def ui_logs(request: Request, name: Name):
+        get_spec(name)
+        return page(request, "_logs.html", name=name, logs=logs_of(name))
 
     @admin.post("/dashboards/{name}/start", response_class=HTMLResponse)
     def ui_start(request: Request, name: Name):
