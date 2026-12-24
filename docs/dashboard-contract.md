@@ -16,7 +16,9 @@ cpu: 256
 memory: 512
 idle_timeout_seconds: 300
 always_on: false
-env: { REGION_FILTER: "EMEA" }   # plain settings; no secrets in v0
+env: { REGION_FILTER: "EMEA" }   # plain settings, stored and shown as text
+secrets:                         # names of secrets in AWS Secrets Manager, never values
+  DB_PASSWORD: dashyard/sales/db:password
 ```
 
 ## Fields
@@ -36,6 +38,7 @@ env: { REGION_FILTER: "EMEA" }   # plain settings; no secrets in v0
 | `health_path` | no | | A path starting with `/`. dashyard requests it to decide the container is ready, and only a 2xx or 3xx answer counts. Without it, any answer to `/` counts. |
 | `start_timeout_seconds` | no | `300` | 10-3600. How long the container may take to become ready before it is stopped as failed. |
 | `env` | no | `{}` | Environment variables, as text. Names may not start with `AWS_` or `DASHYARD_`, and may not look like secrets (see below). |
+| `secrets` | no | `{}` | Environment variable to the **name** of a secret in AWS Secrets Manager, optionally `:field` for one field of a JSON secret. Up to 20. Only the dashboard's own: names starting `<prefix><dashboard name>/`. See [secrets](#secrets). |
 
 Unknown fields are an error, so a typo is caught rather than ignored.
 
@@ -97,7 +100,9 @@ access.groups: List should have at least 1 item after validation, not 0
 data: the bucket 'payroll' is not one this dashyard lets dashboards read. Allowed: sales-data, shared-data
 image: 'nginx:latest' is named by tag, and a tag can be moved to different code later. This dashyard only runs images named by digest: <repository>@sha256:<64 hex digits> (docker push prints it)
 image: 'nginx:latest' is not from a registry this dashyard runs images from. Allowed: 123456789012.dkr.ecr.eu-west-1.amazonaws.com/dashboards
-env: DB_PASSWORD looks like a secret. dashyard v0 has no secrets management: env values are stored and shown as plain text
+env: DB_PASSWORD looks like a secret, and env values are stored and shown as plain text. Put it in Secrets Manager and name it under 'secrets' instead
+secrets.DB_PASSWORD: 'dashyard/ops/db' is not one of this dashboard's own secrets. They are the ones whose names start with 'dashyard/sales/'
+secrets.DB_PASSWORD: the secret 'dashyard/sales/db' does not exist in Secrets Manager. Create it there first; dashyard only ever holds its name
 colour: Extra inputs are not permitted
 ```
 
@@ -111,6 +116,8 @@ The rules live in one place, `src/dashyard/contract.py`.
   prefix to configure.
 - **Its `env`**, plus `AWS_REGION`, `AWS_DEFAULT_REGION`, `DASHYARD_NAME` and
   `DASHYARD_VIEWER_PUBLIC_KEY`.
+- **Its `secrets`**, as environment variables, read from Secrets Manager when the
+  container starts. See [secrets](#secrets).
 - **Read-only AWS credentials limited to its `data` locations**, supplied the way the AWS
   SDKs already look for them, so `boto3.client("s3")` and its equivalents just work.
   Locally the credentials are for the AWS Emulator, which also needs `AWS_ENDPOINT_URL`
@@ -122,6 +129,44 @@ The rules live in one place, `src/dashyard/contract.py`.
   check it with is in `DASHYARD_VIEWER_PUBLIC_KEY`. Using it is optional; see
   [sign-in](sign-in.md#telling-the-container-who-is-looking).
 - **A writable, throwaway filesystem.** Nothing written in the container survives a stop.
+
+## Secrets
+
+A dashboard that needs a database password or an API key names it; it never contains it.
+
+```yaml
+secrets:
+  DB_PASSWORD: dashyard/sales/db:password   # the "password" field of a JSON secret
+  API_TOKEN: dashyard/sales/api             # the whole secret, as text
+```
+
+1. Create the secret in AWS Secrets Manager yourself, named
+   `<prefix><dashboard name>/<anything>`. The prefix is the deployment's (`dashyard/`
+   locally; in AWS whatever `-c secrets_prefix=` was given, and without it dashboards
+   get no secrets at all).
+2. Name it in `dashboard.yaml`. Registration is refused if it is not there, or is not
+   the dashboard's own.
+3. When the container starts, the variable holds the secret's value.
+
+What this does and does not protect:
+
+- **dashyard holds names, not values.** In AWS it is ECS that reads the secret and puts
+  it in the container's environment; dashyard's own role may look a secret up by name
+  and may not read one. Definitions, the audit log and the admin UI show the name only.
+- **A secret belongs to a dashboard name.** `sales` cannot be given `dashyard/ops/...`.
+  So whoever may register a dashboard called `sales` (an administrator, or a repository
+  allowed to deploy that name) can have its secrets handed to an image of their choosing.
+  Decide who may deploy a name with that in mind.
+- **The container can read its own secrets, and so can its code.** They are environment
+  variables. A changed secret is picked up at the container's next start, not before.
+- The container's AWS credentials are unchanged: read-only S3. It cannot call Secrets
+  Manager itself.
+- Secrets encrypted with a KMS key of your own need that key to allow the stack's
+  dashboard execution role; the stack does not arrange that. The default key works.
+
+Locally there is no ECS, so dashyard itself reads the secret from the AWS Emulator and
+passes it on. That is a stand-in for trying a dashboard out, with the emulator's
+secrets (`aws secretsmanager create-secret` against it), not the arrangement above.
 
 ## What the container never gets
 
@@ -202,5 +247,4 @@ off; dashyard has already refused requests from other origins.
 
 ## Not in the contract yet
 
-Secrets, more than one instance, health check paths, custom domains, and public
-dashboards. See the "Not yet" list in the README.
+More than one instance, custom domains, and public dashboards. See the "Not yet" list in the README.

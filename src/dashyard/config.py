@@ -40,6 +40,12 @@ class Settings:
         default_factory=lambda: float(_env("DASHYARD_VCPU_HOUR_PRICE") or 0)
     )
     gb_hour_price: float = field(default_factory=lambda: float(_env("DASHYARD_GB_HOUR_PRICE") or 0))
+    # Dashboards may be given secrets from AWS Secrets Manager whose names start with this
+    # followed by the dashboard's own name ("dashyard/" -> "dashyard/sales/..."). Empty:
+    # no secrets at all. Locally the AWS Emulator's Secrets Manager stands in.
+    secrets_prefix: str = field(
+        default_factory=lambda: _env("DASHYARD_SECRETS_PREFIX", "dashyard/")
+    )
     # A container that has not answered an HTTP request this long after starting is stopped.
     start_timeout_seconds: int = field(
         default_factory=lambda: int(_env("DASHYARD_START_TIMEOUT_SECONDS", "300"))

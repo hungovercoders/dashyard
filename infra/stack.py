@@ -8,7 +8,7 @@ dashyard itself, but egress is open. Private subnets and egress controls are the
 import re
 from pathlib import Path
 
-from aws_cdk import CfnOutput, Duration, RemovalPolicy, Stack
+from aws_cdk import ArnFormat, CfnOutput, Duration, RemovalPolicy, Stack
 from aws_cdk import aws_certificatemanager as acm
 from aws_cdk import aws_cognito as cognito_
 from aws_cdk import aws_ec2 as ec2
@@ -52,6 +52,7 @@ class DashyardStack(Stack):
         cognito: str | None = None,
         cognito_domain_prefix: str | None = None,
         dashyard_instances: str | None = None,
+        secrets_prefix: str | None = None,
         **kwargs,
     ) -> None:
         super().__init__(scope, id, **kwargs)
@@ -108,6 +109,11 @@ class DashyardStack(Stack):
             raise StackConfigError("require_digests: say true or false (the default is true)")
         if dashyard_instances is not None and dashyard_instances not in ("1", "2", "3", "4"):
             raise StackConfigError("dashyard_instances: a number from 1 to 4 (the default is 1)")
+        if secrets_prefix is not None and not re.fullmatch(r"[A-Za-z0-9_+=.@-]+/", secrets_prefix):
+            raise StackConfigError(
+                "secrets_prefix: a name ending in a slash, like dashyard/. Dashboards may "
+                "then be given the Secrets Manager secrets named <prefix><dashboard>/..."
+            )
         if private_dashboards not in (None, "true", "false"):
             raise StackConfigError("private_dashboards: say true or false (the default is false)")
         private = private_dashboards == "true"
@@ -178,6 +184,24 @@ class DashyardStack(Stack):
             assumed_by=iam.ServicePrincipal("ecs-tasks.amazonaws.com"),
         )
         repo.grant_pull(execution_role)
+        # Optional: secrets for dashboards. ECS itself (with this role) reads a secret and
+        # puts it in the container's environment; dashyard may only look one up by name.
+        dashboard_secrets = (
+            self.format_arn(
+                service="secretsmanager",
+                resource="secret",
+                resource_name=f"{secrets_prefix}*",
+                arn_format=ArnFormat.COLON_RESOURCE_NAME,
+            )
+            if secrets_prefix
+            else None
+        )
+        if dashboard_secrets:
+            execution_role.add_to_principal_policy(
+                iam.PolicyStatement(
+                    actions=["secretsmanager:GetSecretValue"], resources=[dashboard_secrets]
+                )
+            )
         template = ecs.FargateTaskDefinition(
             self,
             "DashboardTemplate",
@@ -243,6 +267,11 @@ class DashyardStack(Stack):
                 ("EcrApi", ec2.InterfaceVpcEndpointAwsService.ECR),
                 ("EcrDocker", ec2.InterfaceVpcEndpointAwsService.ECR_DOCKER),
                 ("Logs", ec2.InterfaceVpcEndpointAwsService.CLOUDWATCH_LOGS),
+                *(
+                    [("Secrets", ec2.InterfaceVpcEndpointAwsService.SECRETS_MANAGER)]
+                    if secrets_prefix
+                    else []
+                ),
             ):
                 vpc.add_interface_endpoint(name, service=service, subnets=isolated)
             s3_endpoint = vpc.add_gateway_endpoint(
@@ -402,6 +431,8 @@ class DashyardStack(Stack):
                     **sign_in,
                     "DASHYARD_ADMIN_GROUPS": ",".join(admins),
                     "DASHYARD_DATA_BUCKETS": "*" if any_bucket else ",".join(buckets),
+                    # Empty: dashboards get no secrets.
+                    "DASHYARD_SECRETS_PREFIX": secrets_prefix or "",
                     # Images are named by digest unless that was switched off at deploy time.
                     "DASHYARD_REQUIRE_DIGESTS": "false" if require_digests == "false" else "true",
                     # Images come from this stack's repository, plus whatever else was
@@ -488,6 +519,16 @@ class DashyardStack(Stack):
                 conditions={"StringEquals": {"iam:PassedToService": "ecs-tasks.amazonaws.com"}},
             )
         )
+
+        if dashboard_secrets:
+            role.add_to_principal_policy(
+                iam.PolicyStatement(
+                    # To say at registration that a named secret is not there, and to give
+                    # ECS its full name. Not GetSecretValue: dashyard never reads one.
+                    actions=["secretsmanager:DescribeSecret"],
+                    resources=[dashboard_secrets],
+                )
+            )
 
         # --- optional: a role GitHub Actions can assume to push dashboard images ----------
         if pushers:

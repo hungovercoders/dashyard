@@ -193,6 +193,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         data_buckets=contract.Policy.allowlist(settings.data_buckets),
         image_registries=contract.Policy.allowlist(settings.image_registries),
         require_digest=settings.require_digests,
+        secrets_prefix=settings.secrets_prefix or None,
     )
     admin_groups = [g.strip() for g in settings.admin_groups.split(",") if g.strip()]
 
@@ -619,7 +620,12 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         else since they loaded it. A deploy gives none: it means "make it this"."""
         spec = contract.parse_dashboard(text, policy)
         if storage.get_dashboard_text(spec.name) != text:
-            runner.prepare(job_for(spec))  # in AWS: its role, limited to its data locations
+            try:
+                # In AWS: its role, limited to its data locations. And its secrets are
+                # looked up by name, so that one that is not there is reported now.
+                runner.prepare(job_for(spec))
+            except ValueError as e:
+                raise ContractError([str(e)]) from None
             existed = spec.name in known["names"]
             try:
                 storage.put_dashboard(spec.name, text, version)
@@ -636,6 +642,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
             audit(
                 "dashboard.changed" if existed else "dashboard.registered", spec.name, by,
                 image=spec.image, data=spec.data, groups=spec.access.groups,
+                secrets=sorted(spec.secrets.values()),  # their names; dashyard has no values
             )  # fmt: skip
             stop(spec.name, held=False, why="its definition changed")
         return spec
@@ -662,6 +669,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
             memory=spec.memory,
             timeout_seconds=None if spec.always_on else settings.max_run_seconds,
             data=tuple(spec.data),
+            secrets=tuple(spec.secrets.items()),
         )
 
     # --- dashboards: the one container each -------------------------------------------
