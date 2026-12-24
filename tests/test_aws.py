@@ -84,12 +84,28 @@ def test_the_stack_has_what_dashyard_needs(template):
     )  # no secrets in the template
 
 
+def test_the_state_bucket_keeps_earlier_versions_for_a_month(template):
+    template.has_resource_properties(
+        "AWS::S3::Bucket",
+        {
+            "VersioningConfiguration": {"Status": "Enabled"},
+            "LifecycleConfiguration": {
+                "Rules": Match.array_with(
+                    [{"NoncurrentVersionExpiration": {"NoncurrentDays": 30}, "Status": "Enabled"}]
+                )
+            },
+        },
+    )
+
+
 def test_the_audit_log_is_kept_a_year(template):
     template.has_resource_properties(
         "AWS::S3::Bucket",
         {
             "LifecycleConfiguration": {
-                "Rules": [{"Prefix": "audit/", "ExpirationInDays": 365, "Status": "Enabled"}]
+                "Rules": Match.array_with(
+                    [{"Prefix": "audit/", "ExpirationInDays": 365, "Status": "Enabled"}]
+                )
             }
         },
     )

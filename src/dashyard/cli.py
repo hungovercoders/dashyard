@@ -91,8 +91,18 @@ def deploy(args) -> None:
     sys.exit(1)
 
 
+def _version() -> str:
+    try:
+        from importlib.metadata import version
+
+        return version("dashyard")
+    except Exception:  # noqa: BLE001 - the single file copied somewhere, not installed
+        return "unknown"
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="dashyard", description="Deploy dashboards to dashyard.")
+    parser.add_argument("--version", action="version", version=f"dashyard {_version()}")
     commands = parser.add_subparsers(dest="command", required=True)
     command = commands.add_parser("deploy", help="register or replace a dashboard")
     command.add_argument("file", help="path to a dashboard.yaml")
