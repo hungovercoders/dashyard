@@ -32,6 +32,8 @@ env: { REGION_FILTER: "EMEA" }   # plain settings; no secrets in v0
 | `memory` | no | `512` | MiB, and a size Fargate allows for that `cpu` (see below). |
 | `idle_timeout_seconds` | no | `300` | 60-86400. The container is stopped after this long with no request and no open WebSocket. |
 | `always_on` | no | `false` | `true` keeps one container running whether or not anyone is looking. |
+| `health_path` | no | | A path starting with `/`. dashyard requests it to decide the container is ready, and only a 2xx or 3xx answer counts. Without it, any answer to `/` counts. |
+| `start_timeout_seconds` | no | `300` | 10-3600. How long the container may take to become ready before it is stopped as failed. |
 | `env` | no | `{}` | Environment variables, as text. Names may not start with `AWS_` or `DASHYARD_`, and may not look like secrets (see below). |
 
 Unknown fields are an error, so a typo is caught rather than ignored.
@@ -134,9 +136,12 @@ The rules live in one place, `src/dashyard/contract.py`.
 
 ## What dashyard expects of the container
 
-- It answers HTTP on `port` within five minutes of starting. dashyard decides "ready" by
-  making an HTTP request to `/`; any response counts, whatever its status, and so does a
-  page that is slow to build.
+- It answers HTTP on `port` within five minutes of starting (or `start_timeout_seconds`).
+  dashyard decides "ready" by making an HTTP request to `/`; any response counts, whatever
+  its status, and so does a page that is slow to build. If that is too generous for your
+  app (it answers before it can serve, or `/` is a slow page), set `health_path` to
+  something cheap that says "ready": then only a 2xx or 3xx answer from that path counts.
+  Viewers see the "starting" page until it does.
 - A single request may take up to ten minutes. After that the viewer gets a 504.
 - It serves at `/`.
 - It copes with being stopped at any moment and started again later. With

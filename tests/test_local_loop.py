@@ -1,6 +1,7 @@
 """The local loop: register a dashboard, open its address, and it is started and proxied."""
 
 import time
+from datetime import timedelta
 
 from conftest import HTML, dashboard_yaml, register, websocket
 
@@ -167,6 +168,45 @@ def test_a_container_that_never_answers_is_stopped(admin, on, app, runner, setti
     state = admin.get("/api/dashboards/sales").json()
     assert state["status"] == "stopped" and "nothing answered HTTP on port 8501" in state["error"]
     assert not runner.apps
+
+
+def test_with_a_health_path_only_a_success_from_it_counts_as_ready(admin, on, runner):
+    register(admin, dashboard_yaml(health_path="/healthz"))
+    sales = on("sales")
+    sales.get("/")  # starts it
+    container = runner.app_for("sales")
+    container.statuses["/healthz"] = 503  # up, answering, but not ready yet
+    assert sales.get("/", headers=HTML).status_code == 503
+    assert admin.get("/api/dashboards/sales").json()["status"] == "starting"
+    assert [r["path"] for r in container.requests] == ["/healthz", "/healthz"]  # nothing else
+    container.statuses["/healthz"] = 200
+    assert sales.get("/page").json()["path"] == "/page"
+    assert admin.get("/api/dashboards/sales").json()["status"] == "running"
+
+
+def test_a_health_path_that_never_passes_fails_with_a_message_naming_it(admin, on, app, runner):
+    register(admin, dashboard_yaml(health_path="/healthz", start_timeout_seconds=30))
+    on("sales").get("/")
+    runner.app_for("sales").statuses["/healthz"] = 500
+    instance = app.state.storage.get_instance("sales")
+    assert (instance.health_path, instance.start_timeout_seconds) == ("/healthz", 30)
+    instance.started_at = instance.started_at - timedelta(seconds=25)
+    app.state.storage.put_instance(instance)
+    assert admin.get("/api/dashboards/sales").json()["status"] == "starting"  # 25s: still inside
+    instance.started_at = instance.started_at - timedelta(seconds=10)
+    app.state.storage.put_instance(instance)
+    state = admin.get("/api/dashboards/sales").json()
+    assert state["status"] == "stopped"
+    assert "/healthz on port 8501 did not answer with a success within 30 seconds" in state["error"]
+
+
+def test_without_a_health_path_any_answer_counts_as_before(admin, on, runner):
+    register(admin, dashboard_yaml())
+    sales = on("sales")
+    sales.get("/")
+    runner.app_for("sales").statuses["/"] = 500  # an error page is still "something answers"
+    assert sales.get("/").status_code == 500
+    assert admin.get("/api/dashboards/sales").json()["status"] == "running"
 
 
 def test_reaching_the_backstop_lifetime_is_not_an_error(admin, on, runner, settings):

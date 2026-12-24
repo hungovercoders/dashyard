@@ -211,6 +211,18 @@ def test_env_is_plain_settings_only():
     assert errors(dashboard_yaml(env={"FLAG": True}))  # quote it: a container only sees text
 
 
+def test_health_path_and_start_timeout():
+    spec = parse_dashboard(dashboard_yaml(health_path="/_stcore/health", start_timeout_seconds=60))
+    assert (spec.health_path, spec.start_timeout_seconds) == ("/_stcore/health", 60)
+    plain = parse_dashboard(dashboard_yaml())
+    assert (plain.health_path, plain.start_timeout_seconds) == (None, None)
+    assert parse_dashboard(dashboard_yaml(health_path="/health?full=1")).health_path
+    for bad in ("health", "http://evil.example/x", "/a b", ""):
+        assert errors(dashboard_yaml(health_path=bad))[0].startswith("health_path:"), bad
+    assert errors(dashboard_yaml(start_timeout_seconds=5))[0].startswith("start_timeout_seconds:")
+    assert errors(dashboard_yaml(start_timeout_seconds=99999))
+
+
 def test_not_yaml_and_not_a_mapping():
     assert "not valid YAML" in errors("name: [unclosed")[0]
     assert "must be a mapping" in errors("- just\n- a list")[0]

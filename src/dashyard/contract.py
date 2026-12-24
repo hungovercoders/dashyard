@@ -82,6 +82,13 @@ class DashboardSpec(_Strict):
     # Stopped after this long with no requests and no open WebSocket.
     idle_timeout_seconds: int = Field(default=300, ge=60, le=86400)
     always_on: bool = False
+    # How dashyard decides the container is ready. Left out: any answer to a request for
+    # "/" counts, even a slow one. Given: only a 2xx or 3xx answer from this path does.
+    health_path: str | None = Field(
+        default=None, pattern=r"^/[A-Za-z0-9._~!$&'()*+,;=:@/%?-]*$", max_length=200
+    )
+    # How long the container may take to become ready. Left out: the deployment's default.
+    start_timeout_seconds: int | None = Field(default=None, ge=10, le=3600)
     env: dict[str, str] = Field(default_factory=dict)
 
     @field_validator("name")
@@ -159,6 +166,8 @@ class Instance(BaseModel):
     status: Literal["starting", "running", "stopped"]
     instance_id: str
     port: int  # the port the container listens on, from dashboard.yaml when it started
+    health_path: str | None = None  # as in dashboard.yaml when it started
+    start_timeout_seconds: int | None = None
     started_at: datetime
     stopped_at: datetime | None = None
     handle: str | None = None  # runner's reference: container name or task ARN

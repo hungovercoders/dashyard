@@ -41,6 +41,7 @@ class FakeApp:
         self.env = env
         self.requests: list[dict] = []
         self.set_cookies: list[str] = []
+        self.statuses: dict[str, int] = {}  # path -> the status to answer it with
         name = env["DASHYARD_NAME"]
 
         async def app(scope, receive, send):
@@ -68,7 +69,8 @@ class FakeApp:
                 self.requests.append(seen)
                 out = [(b"content-type", b"application/json")]
                 out += [(b"set-cookie", c.encode()) for c in self.set_cookies]
-                await send({"type": "http.response.start", "status": 200, "headers": out})
+                status = self.statuses.get(scope["path"], 200)
+                await send({"type": "http.response.start", "status": status, "headers": out})
                 payload = json.dumps({"app": name, **seen}).encode()
                 await send({"type": "http.response.body", "body": payload})
 

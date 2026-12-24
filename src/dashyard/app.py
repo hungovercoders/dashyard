@@ -150,19 +150,24 @@ class HostRouter:
         await send({"type": "http.response.body", "body": body})
 
 
-def _answers(address: str) -> bool:
-    """True if an HTTP server answers at the address, with any status.
+def _answers(address: str, health_path: str | None = None) -> bool:
+    """True if the container at the address is ready to be shown to people.
 
-    A plain TCP connect is not enough: Docker accepts connections on a published port even
-    when nothing inside the container is listening on it yet.
+    With no health path: an HTTP server answers a request for "/", with any status. A plain
+    TCP connect is not enough: Docker accepts connections on a published port even when
+    nothing inside the container is listening on it yet.
+
+    With a health path (from dashboard.yaml): that path answers 2xx or 3xx. Anything else,
+    including no answer in time, means "not yet".
     """
     try:
-        httpx.get(f"http://{address}/", timeout=2, trust_env=False)
-        return True
+        response = httpx.get(f"http://{address}{health_path or '/'}", timeout=2, trust_env=False)
+        return health_path is None or response.status_code < 400
     except httpx.ReadTimeout:
         # Something took the connection and is thinking: a page that is slow to build is
         # still an answer. (A published port with nothing behind it fails at once instead.)
-        return True
+        # A health check that does not answer is not a pass, though.
+        return health_path is None
     except httpx.HTTPError:
         return False
 
@@ -590,17 +595,23 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
             touch(inst.name)  # this process has not seen it before (it restarted)
         if inst.status == "starting":
             address = inst.address or runner.address(inst.handle, inst.port)
-            if address and _answers(address):
+            limit = inst.start_timeout_seconds or settings.start_timeout_seconds
+            if address and _answers(address, inst.health_path):
                 inst.status = "running"
-            elif (datetime.now(UTC) - inst.started_at).total_seconds() > (
-                settings.start_timeout_seconds
-            ):
-                return stopped(
-                    inst,
-                    f"nothing answered HTTP on port {inst.port} within "
-                    f"{settings.start_timeout_seconds} seconds of starting; check that 'port' "
-                    "in dashboard.yaml is the port the container listens on",
-                )
+            elif (datetime.now(UTC) - inst.started_at).total_seconds() > limit:
+                if inst.health_path:
+                    reason = (
+                        f"{inst.health_path} on port {inst.port} did not answer with a "
+                        f"success within {limit} seconds of starting; check 'health_path' "
+                        "and 'port' in dashboard.yaml"
+                    )
+                else:
+                    reason = (
+                        f"nothing answered HTTP on port {inst.port} within {limit} seconds "
+                        "of starting; check that 'port' in dashboard.yaml is the port the "
+                        "container listens on"
+                    )
+                return stopped(inst, reason)
             if address != inst.address or inst.status == "running":
                 inst.address = address
                 storage.put_instance(inst)
@@ -623,6 +634,8 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
                 status="starting",
                 instance_id=contract.new_instance_id(),
                 port=spec.port,
+                health_path=spec.health_path,
+                start_timeout_seconds=spec.start_timeout_seconds,
                 started_at=datetime.now(UTC),
             )
             env = {
