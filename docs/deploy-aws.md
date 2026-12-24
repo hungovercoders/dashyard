@@ -11,8 +11,10 @@ covers.
 
 Proven against the emulator:
 
-- **The template deploys**: every resource, in the default layout, with
-  `private_dashboards=true`, and with `cognito=true` plus a GitHub push role.
+- **The released template deploys**: the one template with every option a parameter is
+  what the tests launch, with different parameters each time: your own provider, with
+  `private_dashboards=true`, and with `cognito=true` plus a GitHub push role and secrets.
+  Parameters the stack would refuse do not deploy.
   CloudFormation resolves every reference, and the settings dashyard's task receives are
   read back and checked.
 - **dashyard runs in AWS mode against what was deployed**, with its real Fargate runner:
@@ -41,6 +43,10 @@ Not proven, because the emulator cannot do it:
   domain, WebSockets through it, whether tasks in private subnets can pull images through
   the VPC endpoints.
 - **Timings and limits**: cold start, IAM's delay before a new role is usable, quotas.
+- **The timeout sidecar's image in the private layout.** There it comes through an ECR
+  pull-through cache, so that nothing has to be built into your account's registry
+  first. The emulator accepts the rule; whether a task in an isolated subnet really gets
+  the image that way, with the permissions the stack gives, is untried.
 
 One caveat about the emulator itself: it is installed from AWS's "latest" package, which
 cannot be pinned to a version and changes often. CI runs daily on `main` and prints the
@@ -66,6 +72,34 @@ The stack refuses to synthesize without the first four, and says which are missi
 
 ## Deploy
 
+There are two ways. They create the same thing: the template in the first is generated
+from the stack in the second, and a test checks that for every combination of options
+the two are identical.
+
+### From the released template
+
+Each [release](https://github.com/hungovercoders/dashyard/releases) has a
+`dashyard.template.json`: one CloudFormation template with every option below as a
+parameter. Launch it from the CloudFormation console (Create stack, upload the file) or:
+
+```sh
+aws cloudformation deploy --stack-name dashyard --template-file dashyard.template.json \
+  --capabilities CAPABILITY_NAMED_IAM \
+  --parameter-overrides Domain=dash.example.com \
+    CertificateArn=arn:aws:acm:eu-west-1:123456789012:certificate/... \
+    DataBuckets=sales-data,shared-data Cognito=true
+```
+
+Nothing is built and no CDK is needed: it runs the release's published image. The
+parameters are the options listed below under other names (`-c data_buckets=` is
+`DataBuckets`, and so on); the console describes each. Lists are separated by commas
+with no spaces. A combination that makes no sense, such as Cognito together with a
+provider of your own, is refused at launch with the reason.
+
+### From a checkout
+
+Builds dashyard's image from this source; for trying changes to dashyard itself.
+
 ```sh
 task bootstrap          # once per account and region
 task deploy -- \
@@ -85,7 +119,7 @@ Optional:
   images named by digest (`...@sha256:...`), so what runs cannot change unless the
   definition does.
 - `-c cognito=true`, in place of `oidc_issuer` and `oidc_client_id`: the stack makes a
-  Cognito user pool for dashyard. See
+  Cognito user pool for dashyard, with a group for the first of `admin_groups`. See
   [sign-in](sign-in.md#a-cognito-user-pool-of-dashyards-own).
 - `-c secrets_prefix=dashyard/`: let dashboards be given secrets from AWS Secrets Manager
   named `dashyard/<dashboard name>/...`. Without it, none. ECS may then read secrets

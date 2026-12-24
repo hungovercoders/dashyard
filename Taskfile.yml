@@ -80,6 +80,10 @@ tasks:
     desc: Synthesize the CloudFormation template (pass the -c settings after --)
     cmds: ["cdk synth {{.CLI_ARGS}}"]
 
+  template:
+    desc: Write the released CloudFormation template, every option a parameter, to dashyard.template.json
+    cmds: ["uv run python infra/template.py {{.CLI_ARGS}} > dashyard.template.json"]
+
   bootstrap:
     desc: One-time CDK bootstrap of the account/region
     cmds: [cdk bootstrap]

@@ -31,7 +31,9 @@ are tested; publishing needs the AWS set-up below, which only the owner can do.
 The workflow then runs lint and the tests on that commit, refuses if the tag and the
 version disagree or the changelog has no section for it, builds the image on a base
 image pinned by digest, pushes it, and creates the GitHub release with the changelog
-section and the image's digest. A version already published is never replaced.
+section and the image's digest. It attaches `dashyard.template.json`, the template with
+every option a parameter and that image, by digest, as its default (`task template`
+writes the same file locally). A version already published is never replaced.
 
 ## What is not done yet
 
@@ -39,5 +41,3 @@ section and the image's digest. A version already published is never replaced.
   does not ask for it yet.
 - The published image is built from the tested commit, but the tests run from source,
   not against the built image.
-- The stack still builds dashyard's image from a checkout; pointing a released template
-  at the published image is the next packaging step.

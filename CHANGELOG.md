@@ -24,6 +24,8 @@ The first release. State format 1.
 - An audit log, usage per dashboard, container logs in the admin UI.
 - Several dashyard tasks can share the same dashboards.
 - Optional: dashboards with no route to the internet.
+- Deployed from one CloudFormation template with every option a parameter, or with the
+  CDK from a checkout.
 
 ### Not yet
 

@@ -23,7 +23,8 @@ from aws_cdk import aws_s3 as s3
 from constructs import Construct
 
 ROOT = str(Path(__file__).parent.parent)
-BUSYBOX = "public.ecr.aws/docker/library/busybox:stable"
+BUSYBOX_PATH = "docker/library/busybox:stable"  # under public.ecr.aws
+CACHE_PREFIX = "ecr-public"  # where this account's registry keeps copies of public images
 ROLE_PATH = "/dashyard/"  # must match FargateRunner.ROLE_PATH
 
 
@@ -53,6 +54,7 @@ class DashyardStack(Stack):
         cognito_domain_prefix: str | None = None,
         dashyard_instances: str | None = None,
         secrets_prefix: str | None = None,
+        image: str | None = None,
         **kwargs,
     ) -> None:
         super().__init__(scope, id, **kwargs)
@@ -223,7 +225,8 @@ class DashyardStack(Stack):
         )
         template.add_container(
             "dashboard",
-            image=ecs.ContainerImage.from_registry(BUSYBOX),  # placeholder, replaced per start
+            # A placeholder: dashyard puts the dashboard's own image here at each start.
+            image=ecs.ContainerImage.from_registry(f"public.ecr.aws/{BUSYBOX_PATH}"),
             essential=True,
             logging=ecs.LogDrivers.aws_logs(stream_prefix="dashboard", log_group=dashboard_logs),
         )
@@ -231,15 +234,12 @@ class DashyardStack(Stack):
         # exits after TIMEOUT_SECONDS, which makes ECS stop the whole task.
         template.add_container(
             "timeout",
-            # In private subnets a public registry is out of reach: use a copy in this
-            # account's registry instead (infra/sidecar).
-            image=(
-                ecs.ContainerImage.from_asset(
-                    str(Path(__file__).parent / "sidecar"),
-                    platform=ecr_assets.Platform.LINUX_AMD64,
-                )
+            # In private subnets a public registry is out of reach: there the image comes
+            # through this account's own registry, which fetches and keeps a copy (below).
+            image=ecs.ContainerImage.from_registry(
+                f"{self.account}.dkr.ecr.{self.region}.{self.url_suffix}/{CACHE_PREFIX}/{BUSYBOX_PATH}"
                 if private
-                else ecs.ContainerImage.from_registry(BUSYBOX)
+                else f"public.ecr.aws/{BUSYBOX_PATH}"
             ),
             essential=True,
             readonly_root_filesystem=True,
@@ -261,6 +261,32 @@ class DashyardStack(Stack):
             description="dashyard dashboards: inbound from dashyard only",
             allow_all_outbound=True,
         )
+
+        if private:
+            # A pull-through cache: ECR itself fetches the sidecar's public image the first
+            # time a task asks for it, so the task needs no route to the internet.
+            ecr.CfnPullThroughCacheRule(
+                self,
+                "PublicImageCache",
+                ecr_repository_prefix=CACHE_PREFIX,
+                upstream_registry_url="public.ecr.aws",
+            )
+            execution_role.add_to_principal_policy(
+                iam.PolicyStatement(
+                    actions=[
+                        "ecr:CreateRepository",
+                        "ecr:BatchImportUpstreamImage",
+                        "ecr:BatchCheckLayerAvailability",
+                        "ecr:GetDownloadUrlForLayer",
+                        "ecr:BatchGetImage",
+                    ],
+                    resources=[
+                        self.format_arn(
+                            service="ecr", resource="repository", resource_name=f"{CACHE_PREFIX}/*"
+                        )
+                    ],
+                )
+            )
 
         # --- private dashboards: no way out except to AWS services they need --------------
         # The subnets have no internet gateway and no NAT. What a task needs is reached
@@ -293,7 +319,7 @@ class DashyardStack(Stack):
                         principals=[iam.AnyPrincipal()],
                         actions=["s3:GetObject", "s3:ListBucket", "s3:GetBucketLocation"],
                         resources=[
-                            f"arn:aws:s3:::{b}{suffix}" for b in buckets for suffix in ("", "/*")
+                            f"arn:aws:s3:::{b}{suffix}" for suffix in ("", "/*") for b in buckets
                         ],
                     )
                 )
@@ -313,7 +339,7 @@ class DashyardStack(Stack):
         readable = (
             ["*"]
             if any_bucket
-            else [f"arn:aws:s3:::{b}{suffix}" for b in buckets for suffix in ("", "/*")]
+            else [f"arn:aws:s3:::{b}{suffix}" for suffix in ("", "/*") for b in buckets]
         )
         boundary = iam.ManagedPolicy(
             self,
@@ -382,14 +408,15 @@ class DashyardStack(Stack):
                     domain_prefix=cognito_domain_prefix or f"dashyard-{self.account}"
                 ),
             )
-            for group in admins:  # so there is someone to put the first administrator in
-                cognito_.CfnUserPoolGroup(
-                    self,
-                    f"Group{''.join(c for c in group.title() if c.isalnum())}",
-                    user_pool_id=pool.user_pool_id,
-                    group_name=group,
-                    description="May use dashyard's admin UI and API",
-                )
+            # The first admin group, so there is somewhere to put the first administrator.
+            # (Any others are made with `task cognito-user`, which creates a missing group.)
+            cognito_.CfnUserPoolGroup(
+                self,
+                "AdminGroup",
+                user_pool_id=pool.user_pool_id,
+                group_name=admins[0],
+                description="May use dashyard's admin UI and API",
+            )
             sign_in = {
                 "DASHYARD_OIDC_ISSUER": pool.user_pool_provider_url,
                 "DASHYARD_OIDC_CLIENT_ID": client.user_pool_client_id,
@@ -421,10 +448,16 @@ class DashyardStack(Stack):
             # Dashboards hold WebSockets open; the default of 60 seconds would cut quiet ones.
             idle_timeout=Duration.seconds(600),
             task_image_options=ecs_patterns.ApplicationLoadBalancedTaskImageOptions(
-                image=ecs.ContainerImage.from_asset(
-                    ROOT,
-                    platform=ecr_assets.Platform.LINUX_AMD64,
-                    exclude=["cdk.out", ".venv", ".git", "node_modules", ".emulator", "docs"],
+                # A released image, named when the template is launched; or, from a
+                # checkout (`task deploy`), built from this source.
+                image=(
+                    ecs.ContainerImage.from_registry(image)
+                    if image
+                    else ecs.ContainerImage.from_asset(
+                        ROOT,
+                        platform=ecr_assets.Platform.LINUX_AMD64,
+                        exclude=["cdk.out", ".venv", ".git", "node_modules", ".emulator", "docs"],
+                    )
                 ),
                 container_port=8000,
                 environment={
@@ -443,9 +476,8 @@ class DashyardStack(Stack):
                     "DASHYARD_REQUIRE_DIGESTS": "false" if require_digests == "false" else "true",
                     # Images come from this stack's repository, plus whatever else was
                     # named at deploy time (nothing, unless you say so).
-                    "DASHYARD_IMAGE_REGISTRIES": ",".join(
-                        [repo.repository_uri, *registries] if "*" not in registries else ["*"]
-                    ),
+                    # (A * among them means any registry; dashyard reads it that way.)
+                    "DASHYARD_IMAGE_REGISTRIES": f"{repo.repository_uri},{','.join(registries)}",
                     "DASHYARD_ECS_CLUSTER": cluster.cluster_name,
                     "DASHYARD_TASK_TEMPLATE": template.family,
                     "DASHYARD_SUBNETS": ",".join(s.subnet_id for s in dashboard_subnets),

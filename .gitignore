@@ -3,6 +3,7 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 cdk.out/
+dashyard.template.json
 node_modules/
 .env
 .emulator/
