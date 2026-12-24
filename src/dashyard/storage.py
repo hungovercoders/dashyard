@@ -4,6 +4,7 @@ There is no database. This is the only module that touches dashyard's bucket, an
 touches a dashboard's data.
 """
 
+import hashlib
 import json
 import secrets
 
@@ -16,6 +17,11 @@ from .config import Settings
 # What S3 answers when a conditional write loses: the condition failed, or (for a create)
 # another write to the same key was in flight.
 CONFLICT_CODES = ("PreconditionFailed", "ConditionalRequestConflict", "412", "409")
+
+
+def _digest(person: str) -> str:
+    """People are filed under a digest of their email, not the email itself."""
+    return hashlib.sha256(person.encode()).hexdigest()
 
 
 class Conflict(Exception):
@@ -149,6 +155,20 @@ class Storage:
         for key in (contract.instance_key(name), contract.log_key(name)):
             self.s3.delete_object(Bucket=self.bucket, Key=key)
 
+    # usage: who opened a dashboard and how long it ran (see contract.apply_usage)
+
+    def get_usage(self, name: str) -> dict:
+        return json.loads(self._get(contract.usage_key(name)) or "{}")
+
+    def record_usage(self, name: str, event: str, who: str, at: float) -> None:
+        """Count one event, without losing one counted by another process meanwhile."""
+        self._update(
+            contract.usage_key(name),
+            "application/json",
+            lambda text: json.dumps(contract.apply_usage(json.loads(text), event, who, at)),
+            "{}",
+        )
+
     # the last output of a dashboard's previous container, kept when it stops
 
     def put_log(self, name: str, text: str) -> None:
@@ -205,11 +225,38 @@ class Storage:
         recent = sorted(keys)[-limit:]
         return [json.loads(text) for key in reversed(recent) if (text := self._get(key))]
 
+    # "sign this person out everywhere": sessions that began before this moment are over
+
+    def put_ended(self, person: str, moment: float) -> None:
+        self._put(
+            f"system/ended/{_digest(person)}.json",
+            json.dumps({"before": moment}),
+            "application/json",
+        )
+
+    def get_ended(self, person: str) -> float:
+        text = self._get(f"system/ended/{_digest(person)}.json")
+        return float(json.loads(text)["before"]) if text else 0.0
+
     # instances
 
     def put_instance(self, instance: contract.Instance) -> None:
         key = contract.instance_key(instance.name)
         self._put(key, instance.model_dump_json(), "application/json")
+
+    def change_instance(self, name: str, change) -> contract.Instance | None:
+        """Change a dashboard's instance record without overwriting what another dashyard
+        process wrote meanwhile. ``change`` is given the record as it is now (or None) and
+        returns the record to store, or None to leave it. It may be called more than once.
+        Returns the record as it then stands."""
+
+        def as_text(text: str) -> str | None:
+            current = contract.Instance.model_validate_json(text) if text else None
+            wanted = change(current)
+            return None if wanted is None else wanted.model_dump_json()
+
+        text = self._update(contract.instance_key(name), "application/json", as_text, "")
+        return contract.Instance.model_validate_json(text) if text else None
 
     def get_instance(self, name: str) -> contract.Instance | None:
         text = self._get(contract.instance_key(name))

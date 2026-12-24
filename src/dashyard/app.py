@@ -61,6 +61,11 @@ SWEEP_SECONDS = 15  # how often idle dashboards are looked for
 ROUTE_CACHE_SECONDS = 15
 SPEC_CACHE_SECONDS = 5
 SPEC_CACHE_SIZE = 1024
+# How long a dashboard may stay claimed by a process that has not launched its container
+# yet, before the claim is taken to be abandoned.
+CLAIM_SECONDS = 300
+USAGE_EVENTS = ("session.opened", "container.started", "container.stopped")
+ENDED_CACHE_SECONDS = 30  # how long "sign this person out everywhere" takes to bite
 LOG_LINES = 200  # how much of a container's output the admin UI shows
 LOG_BYTES = 64 * 1024  # and how much of it is kept when the container stops
 RESTART_BACKOFF_SECONDS = 60  # before an always_on dashboard that failed is tried again
@@ -263,9 +268,13 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
             **detail,
         }
 
+        at = time.time()
+
         def write() -> None:
             try:
                 storage.put_audit(record)
+                if dashboard and event in USAGE_EVENTS:  # counted here, never per request
+                    storage.record_usage(dashboard, event, who, at)
             except Exception:  # noqa: BLE001 - losing a record must not break anything else
                 log.exception("could not write audit record %s", record)
 
@@ -312,15 +321,42 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         spec = cached_spec(app_name)
         return spec.access.groups if spec else None
 
+    # "Sign this person out everywhere": the moment before which their sessions no longer
+    # count, kept in the bucket and remembered here for a short while, so that checking it
+    # on every request costs nothing and ending sessions takes effect within that while.
+    ended: dict[str, tuple[float, float]] = {}
+
+    def ended_before(person: str) -> float:
+        now = time.time()
+        known_ = ended.get(person)
+        if known_ and known_[0] > now:
+            return known_[1]
+        if len(ended) >= SPEC_CACHE_SIZE:
+            ended.clear()
+        moment = storage.get_ended(person)
+        ended[person] = (now + ENDED_CACHE_SECONDS, moment)
+        return moment
+
+    def end_sessions(person: str, by: str) -> None:
+        """Every session this person has, on every host, stops counting."""
+        moment = time.time()
+        storage.put_ended(person, moment)
+        ended[person] = (moment + ENDED_CACHE_SECONDS, moment)
+        audit("sessions.ended", None, by, person=person)
+
+    def still_counts(viewer: Viewer) -> bool:
+        return viewer.since >= ended_before(viewer.key)
+
     def session_viewer(connection: Request | WebSocket, app_name: str) -> Viewer | None:
         """Who holds a session for this app on this connection, if anyone."""
         token = connection.cookies.get(cookie("session"))
         if not token:
             return None
         try:
-            return auth.viewer_from_session(token, app_name)
+            viewer = auth.viewer_from_session(token, app_name)
         except AuthError:
             return None  # expired, tampered with, or issued for another app
+        return viewer if still_counts(viewer) else None  # or ended since
 
     def sign_in(request: Request, app_name: str):
         """Send a browser without a session to the sign-in host, to come back with a ticket."""
@@ -350,7 +386,8 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
             return message(request, 400, "Sign-in did not complete", str(e), ("/", "Try again"))
         audit("session.opened", app_name, name_of(viewer))
         response = RedirectResponse(next_path, status_code=303)
-        set_cookie(response, "session", auth.session(viewer, app_name), auth.session_seconds)
+        remaining = max(1, int(auth.expires(viewer) - time.time()))
+        set_cookie(response, "session", auth.session(viewer, app_name), remaining)
         drop_cookie(response, "pending")
         return response
 
@@ -400,9 +437,11 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         if access_groups(app) is None or not state:
             raise HTTPException(404, "there is nothing to sign in to at this address")
         try:
-            return grant(
-                request, auth.viewer_from_sso(request.cookies.get(cookie("sso"))), app, state, next
-            )
+            known_viewer = auth.viewer_from_sso(request.cookies.get(cookie("sso")))
+            # Past half its life, or ended: ask the provider again rather than vouch from
+            # memory. While the person is signed in there, they do not see it happen.
+            if not auth.stale(known_viewer) and still_counts(known_viewer):
+                return grant(request, known_viewer, app, state, next)
         except AuthError:
             pass  # not signed in yet
         if auth.kind == "dev":  # the local stub: everyone is the dev person
@@ -453,7 +492,13 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
 
     @login.get("/logout")
     def logout(request: Request):
-        """Forget the central sign-in, here and (where it offers a way) at the provider."""
+        """Forget the central sign-in, here and (where it offers a way) at the provider, and
+        end the person's sessions on every dashboard."""
+        try:
+            leaving = auth.viewer_from_sso(request.cookies.get(cookie("sso")))
+            end_sessions(leaving.key, name_of(leaving))
+        except AuthError:
+            pass  # nobody was signed in here
         elsewhere = auth.sign_out_url(settings.url("login", "/signed-out"))
         response = RedirectResponse(elsewhere or "/signed-out", status_code=303)
         drop_cookie(response, "sso")
@@ -463,8 +508,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
     def signed_out(request: Request):
         response = message(
             request, 200, "Signed out",
-            "You are signed out here. Dashboards you already opened stay open in this browser "
-            "until their own sessions end.",
+            "You are signed out, here and on every dashboard you had open.",
             (settings.url("admin"), "Sign in again"),
         )  # fmt: skip
         drop_cookie(response, "sso")
@@ -487,7 +531,8 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
                 raise HTTPException(401, str(e)) from e
         else:
             viewer = session_viewer(request, "admin")
-            if viewer is None:
+            # Opening a page with a sign-in past half its life goes round by the provider.
+            if viewer is None or (wants_page(request) and auth.stale(viewer)):
                 raise HTTPException(401, "sign in first")
         if not viewer.may_view(admin_groups):
             raise HTTPException(403, "you are signed in, but not as an administrator of dashyard")
@@ -635,26 +680,48 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         entry["last"] = time.time()
         return entry
 
+    # More than one dashyard process may be looking after the same dashboards (two tasks
+    # behind the load balancer, or the old and new one during a deploy). The lock above
+    # only orders threads in this process, so every change to an instance record goes
+    # through storage.change_instance: S3 refuses a write based on a stale read, and the
+    # change is made again on what is really there. Each change below says what it expects
+    # to find and leaves the record alone otherwise.
+
     def stopped(
         inst: Instance, error: str | None = None, held: bool = False, why: str = ""
     ) -> Instance:
-        audit(
-            "container.stopped", inst.name, "dashyard",
-            why=why or ("it failed" if error else "stopped"),
-            instance=inst.instance_id,
-        )  # fmt: skip
-        inst.status, inst.error, inst.held = "stopped", error, held
-        inst.stopped_at = datetime.now(UTC)
-        storage.put_instance(inst)
+        """Record that this container has stopped, and stop it. If another process already
+        recorded that, its record (and its reason) stands."""
+        marked = []
+
+        def mark(current: Instance | None) -> Instance | None:
+            marked.clear()
+            if current is None or current.instance_id != inst.instance_id:
+                return None  # replaced by a newer one: nothing of ours to record
+            if current.status == "stopped":
+                return None  # already recorded
+            current.status, current.error, current.held = "stopped", error, held
+            current.stopped_at = datetime.now(UTC)
+            marked.append(True)
+            return current
+
+        stored = storage.change_instance(inst.name, mark)
         routes.pop(inst.name, None)
         usage.pop(inst.name, None)
+        if marked:  # said once, by whoever recorded it
+            audit(
+                "container.stopped", inst.name, "dashyard",
+                why=why or ("it failed" if error else "stopped"),
+                instance=inst.instance_id,
+            )  # fmt: skip
         if inst.handle:
-            try:  # keep what it last said: locally its output goes when the container does
-                storage.put_log(inst.name, runner.logs(inst.handle, LOG_LINES)[-LOG_BYTES:])
-            except Exception:  # noqa: BLE001 - logs are a convenience; stopping is not
-                log.exception("could not keep the logs of %s", inst.name)
-            runner.stop(inst.handle)
-        return inst
+            if marked:
+                try:  # keep what it last said: locally its output goes with the container
+                    storage.put_log(inst.name, runner.logs(inst.handle, LOG_LINES)[-LOG_BYTES:])
+                except Exception:  # noqa: BLE001 - logs are a convenience; stopping is not
+                    log.exception("could not keep the logs of %s", inst.name)
+            runner.stop(inst.handle)  # harmless if someone else already has
+        return stored if stored is not None else inst
 
     def logs_of(name: str) -> dict:
         """The recent output of a dashboard's container: the running one, or else the last
@@ -669,7 +736,14 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
 
     def refresh(inst: Instance | None) -> Instance | None:
         """Bring an instance record up to date with what its container is doing."""
-        if inst is None or inst.status == "stopped" or inst.handle is None:
+        if inst is None or inst.status == "stopped":
+            return inst
+        if inst.handle is None:
+            # Claimed by a process that has not launched it yet (see start). If that was
+            # long ago the process died half-way: give the claim up so it can be started.
+            age = (datetime.now(UTC) - inst.started_at).total_seconds()
+            if age > CLAIM_SECONDS:
+                return stopped(inst, why="its start was never finished")
             return inst
         state = runner.poll(inst.handle)
         if not state.running:
@@ -687,9 +761,8 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         if inst.status == "starting":
             address = inst.address or runner.address(inst.handle, inst.port)
             limit = inst.start_timeout_seconds or settings.start_timeout_seconds
-            if address and _answers(address, inst.health_path):
-                inst.status = "running"
-            elif (datetime.now(UTC) - inst.started_at).total_seconds() > limit:
+            ready = bool(address and _answers(address, inst.health_path))
+            if not ready and (datetime.now(UTC) - inst.started_at).total_seconds() > limit:
                 if inst.health_path:
                     reason = (
                         f"{inst.health_path} on port {inst.port} did not answer with a "
@@ -703,9 +776,19 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
                         "container listens on"
                     )
                 return stopped(inst, reason)
-            if address != inst.address or inst.status == "running":
-                inst.address = address
-                storage.put_instance(inst)
+            if address != inst.address or ready:
+
+                def advance(current: Instance | None) -> Instance | None:
+                    if current is None or current.instance_id != inst.instance_id:
+                        return None
+                    if current.status == "stopped":
+                        return None  # stopped meanwhile: that stands
+                    current.address = address
+                    if ready:
+                        current.status = "running"
+                    return current
+
+                inst = storage.change_instance(inst.name, advance) or inst
         return inst
 
     def instance(name: str) -> Instance | None:
@@ -720,7 +803,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
             if storage.get_dashboard_text(spec.name) is None:
                 # Removed while this request was on its way here with the old definition.
                 raise HTTPException(404, f"there is no dashboard called '{spec.name}'")
-            inst = Instance(
+            claim = Instance(
                 name=spec.name,
                 status="starting",
                 instance_id=contract.new_instance_id(),
@@ -729,6 +812,16 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
                 start_timeout_seconds=spec.start_timeout_seconds,
                 started_at=datetime.now(UTC),
             )
+
+            # First claim the dashboard in the shared record, and only then launch: of two
+            # processes that both find it stopped, one's claim is refused, and it waits for
+            # the other's container instead of starting a second.
+            def take(found: Instance | None) -> Instance | None:
+                return claim if found is None or found.status == "stopped" else None
+
+            inst = storage.change_instance(spec.name, take)
+            if inst.instance_id != claim.instance_id:
+                return inst  # another process got there first: theirs is the one
             env = {
                 **spec.env,
                 "AWS_REGION": settings.region,
@@ -737,28 +830,44 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
                 # To check the X-Dashyard-Viewer header with (see docs/sign-in.md).
                 "DASHYARD_VIEWER_PUBLIC_KEY": auth.viewer_public_key,
             }
+            handle, failure = None, None
             try:
                 # The allowlists may have been narrowed since this was registered.
                 problems = contract.policy_problems(spec, policy)
                 if problems:
                     raise RuntimeError("no longer allowed here. " + "; ".join(problems))
-                inst.handle = runner.start(job_for(spec), inst.instance_id, env)
+                handle = runner.start(job_for(spec), claim.instance_id, env)
             except Exception as e:  # noqa: BLE001 - any start failure is shown to the admin
-                inst.status, inst.error = "stopped", f"could not start: {e}"
-                inst.stopped_at = datetime.now(UTC)
-            storage.put_instance(inst)
-            if inst.status != "stopped":
+                failure = f"could not start: {e}"
+
+            def launched(found: Instance | None) -> Instance | None:
+                if found is None or found.instance_id != claim.instance_id:
+                    return None
+                if found.status == "stopped":
+                    return None  # stopped while it was being launched: that stands
+                if failure:
+                    found.status, found.error = "stopped", failure
+                    found.stopped_at = datetime.now(UTC)
+                else:
+                    found.handle = handle
+                return found
+
+            inst = storage.change_instance(spec.name, launched) or claim
+            ours = inst.instance_id == claim.instance_id
+            if handle and not (ours and inst.handle == handle):
+                runner.stop(handle)  # nobody is waiting for it any more: do not leave it running
+            if failure:
+                audit("container.failed-to-start", spec.name, by, error=failure)
+            elif ours and inst.status != "stopped":
                 touch(spec.name)
-                audit("container.started", spec.name, by, instance=inst.instance_id)
-            else:
-                audit("container.failed-to-start", spec.name, by, error=inst.error)
+                audit("container.started", spec.name, by, instance=claim.instance_id)
             return inst
 
     def stop(name: str, held: bool = True, why: str = "") -> Instance | None:
         with locks[name]:
             inst = storage.get_instance(name)
             if inst is not None and inst.status != "stopped":
-                stopped(inst, held=held, why=why)
+                inst = stopped(inst, held=held, why=why)
             return inst
 
     def visit(spec: DashboardSpec, by: str) -> Instance:
@@ -791,8 +900,18 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
                     # sees the traffic; the other must not conclude the dashboard is idle.
                     seen = time.time() if used["sockets"] else used["last"]
                     if seen > (inst.last_used or 0) + 1:
-                        inst.last_used = seen
-                        storage.put_instance(inst)
+                        current_id = inst.instance_id
+
+                        def note(found: Instance | None, seen=seen, current_id=current_id):
+                            if found is None or found.instance_id != current_id:
+                                return None
+                            if found.status == "stopped":
+                                return None
+                            found.last_used = max(found.last_used or 0, seen)
+                            return found
+
+                        inst = storage.change_instance(spec.name, note) or inst
+                        live = inst.status != "stopped"
                 if spec.kept_up(datetime.fromtimestamp(now, UTC)):
                     retry = inst is None or not (
                         inst.held
@@ -825,6 +944,24 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
             "started_at": inst.started_at if live else None,
             "error": inst.error if inst else None,
         }
+
+    def usage_of(spec: DashboardSpec) -> dict:
+        """Who opened a dashboard and how long it ran, over the last 30 days."""
+        audit_flush()  # what just happened is counted too
+        found = contract.summarize_usage(
+            storage.get_usage(spec.name), time.time(), spec.cpu, spec.memory
+        )
+        priced = settings.vcpu_hour_price or settings.gb_hour_price
+        found["estimated_cost"] = (
+            round(
+                found["vcpu_hours"] * settings.vcpu_hour_price
+                + found["gb_hours"] * settings.gb_hour_price,
+                2,
+            )
+            if priced
+            else None
+        )
+        return found
 
     # --- the gateway: a dashboard's own host ------------------------------------------
 
@@ -880,7 +1017,10 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         # Nothing below this line happens without a session for this very dashboard, held
         # by someone who is (still) in one of its groups.
         viewer = session_viewer(request, name)
-        if viewer is None:
+        # No session; or one past half its life on a page load, when going round by the
+        # provider for a fresh one costs the viewer nothing. Requests a page makes itself
+        # keep working until the session really ends.
+        if viewer is None or (wants_page(request) and auth.stale(viewer)):
             return sign_in(request, name)
         if not viewer.may_view(spec.access.groups):
             return message(
@@ -1043,6 +1183,17 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         )
         return parsed
 
+    @admin.post("/api/people/sign-out")
+    def api_sign_out(request: Request, body: Annotated[dict, Body()]):
+        """End every session of one person, on every dashboard. They can sign in again if
+        the provider still lets them; this is for a lost laptop, not for removing access
+        (take them out of the group at the provider for that)."""
+        person = str(body.get("email", "")).strip().lower()
+        if not person:
+            raise HTTPException(422, 'say whose sessions to end: {"email": "..."}')
+        end_sessions(person, name_of(request.state.viewer))
+        return {"signed_out": person}
+
     @admin.get("/api/deployers")
     def api_deployers():
         return contract.parse_deployers(storage.get_deployers_text())
@@ -1082,6 +1233,10 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         audit_flush()
         return storage.list_audit("_system")
 
+    @admin.get("/api/dashboards/{name}/usage")
+    def api_usage(name: Name):
+        return usage_of(get_spec(name))
+
     @admin.get("/api/dashboards/{name}/logs")
     def api_logs(name: Name):
         get_spec(name)
@@ -1114,8 +1269,20 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         if host_kind(request) in ("apex", "login"):
             return RedirectResponse(settings.url("admin"), status_code=307)
         admin_viewer(request)
-        dashboards = [view(s, instance(s.name)) for s in storage.list_dashboards()]
-        return page(request, "dashboards.html", dashboards=dashboards)
+        dashboards = [
+            {**view(s, instance(s.name)), "usage": usage_of(s)} for s in storage.list_dashboards()
+        ]
+        return page(
+            request, "dashboards.html", dashboards=dashboards,
+            signed_out=request.query_params.get("signed_out"),
+        )  # fmt: skip
+
+    @admin.post("/people/sign-out")
+    def ui_sign_out(request: Request, body: Annotated[bytes, Body()]):
+        person = form_field(body, "email").strip().lower()
+        if person:
+            end_sessions(person, name_of(request.state.viewer))
+        return RedirectResponse(f"/?{urlencode({'signed_out': person})}", status_code=303)
 
     @admin.get("/register", response_class=HTMLResponse)
     def ui_register_form(request: Request, dashboard: str | None = None):
@@ -1182,6 +1349,10 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
     def ui_activity(request: Request, name: Name):
         audit_flush()
         return page(request, "_activity.html", name=name, events=storage.list_audit(name))
+
+    @admin.get("/dashboards/{name}/usage", response_class=HTMLResponse)
+    def ui_usage(request: Request, name: Name):
+        return page(request, "_usage.html", name=name, usage=usage_of(get_spec(name)))
 
     @admin.get("/dashboards/{name}/logs", response_class=HTMLResponse)
     def ui_logs(request: Request, name: Name):

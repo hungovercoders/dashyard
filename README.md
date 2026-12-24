@@ -77,6 +77,9 @@ One small FastAPI app. The `Host` header decides which part of it answers:
   that can read its declared S3 locations and nothing else.
 - **What happens is written down.** Sign-ins, refusals, registrations, deploys, and
   every container start and stop go to an audit log in the same bucket.
+- **You can see what is used.** The admin UI shows, per dashboard, when it was last
+  opened, how many people opened it in 30 days and how long its container ran: enough to
+  spot the ones nobody uses and to judge what `always_on` or a `keep_warm` window costs.
 - **The deployment decides what is allowed at all.** Set at deploy time: which buckets
   any dashboard may read, which registries images may come from, and whether images must
   be named by digest (in AWS they must, by default). Nobody can register a dashboard
@@ -113,13 +116,14 @@ v0 leaves these out on purpose:
   fixed monthly cost.
 - **Multi-tenant hosting.** One organisation per deployment.
 - **Public (unauthenticated) dashboards.** Every dashboard needs `access.groups`.
-- **Autoscaling beyond one instance.** One container per dashboard, and one instance of
-  dashyard itself (idle tracking is in memory).
+- **Autoscaling.** One container per dashboard. dashyard itself can run as several tasks
+  (`-c dashyard_instances=2`) so that one dying does not take dashboards offline, but it
+  does not scale itself with load.
 - **Custom domains per dashboard.** Addresses are always `<name>.<apps domain>`.
-- **Usage metering.**
+- **Billing.** dashyard shows who opened each dashboard and how long it ran (below), but
+  it does not meter usage for charging anyone.
 
-Also not there: a confidential OIDC client (use a public client with PKCE), and signing people out
-of every dashboard at once.
+Also not there: a confidential OIDC client (use a public client with PKCE).
 
 ## Status
 

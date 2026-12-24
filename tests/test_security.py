@@ -475,3 +475,145 @@ def test_cookies_set_for_a_parent_domain_are_stripped(on, sales):
         "own=1; Path=/; HttpOnly",
         "exact=6; Domain=sales.dash.test; Path=/",
     ]
+
+
+# --- sessions do not outlive what the provider said -------------------------------------
+
+
+def age(client: TestClient, cookie: str, minutes: float) -> None:
+    """Make a cookie's sign-in look ``minutes`` older than it is, as if that long had gone by."""
+    held = next(c for c in client.cookies.jar if c.name == cookie)
+    claims = jwt.decode(held.value, SECRET, ["HS256"], options={"verify_aud": False})
+    claims["since"] -= minutes * 60
+    claims["exp"] = int(claims["since"] + 3600)
+    held.value = jwt.encode(claims, SECRET, "HS256")  # the same cookie, not a second one
+
+
+def test_no_session_outlives_the_providers_word_by_more_than_the_session_length(settings, on):
+    auth = Auth(settings, SECRET)
+    signed_in_a_while_ago = Viewer(
+        "ann", "ann@example.com", ("analysts",), since=time.time() - 3000
+    )
+    for token in (auth.sso(signed_in_a_while_ago), auth.session(signed_in_a_while_ago, "sales")):
+        claims = jwt.decode(token, SECRET, ["HS256"], options={"verify_aud": False})
+        assert claims["exp"] == int(signed_in_a_while_ago.since + 3600)  # not "an hour from now"
+    # A ticket issued late in a sign-in's life opens a session that ends with that sign-in.
+    ticket = auth.ticket(signed_in_a_while_ago, "sales", "s1")
+    assert auth.redeem(ticket, "sales", "s1").since == signed_in_a_while_ago.since
+    long_gone = Viewer("ann", "ann@example.com", ("analysts",), since=time.time() - 3700)
+    with pytest.raises(Exception, match="expired"):
+        auth.viewer_from_session(auth.session(long_gone, "sales"), "sales")
+
+
+def test_past_half_its_life_a_page_load_goes_round_by_the_provider_unnoticed(
+    browser, sales, provider
+):
+    ann = browser(groups=["analysts"])
+    ann.visit("sales")
+    before = provider.authorizations
+    assert ann.visit("sales", "/fresh").status_code == 200  # fresh: straight through
+    assert provider.authorizations == before
+
+    age(ann.on("sales"), "dashyard", 31)
+    age(ann.on("login"), "dashyard-sso", 31)
+    ann.trail.clear()
+    page = ann.visit("sales", "/reports?year=2026")
+    assert (
+        page.status_code == 200 and page.json()["path"] == "/reports?year=2026"
+    )  # where she was going
+    assert provider.authorizations == before + 1  # asked again, without her doing anything
+    assert (
+        ann.visit("sales").status_code == 200 and provider.authorizations == before + 1
+    )  # and fresh again
+
+
+def test_requests_a_page_makes_itself_keep_working_until_the_session_ends(browser, sales, provider):
+    ann = browser(groups=["analysts"])
+    ann.visit("sales")
+    age(ann.on("sales"), "dashyard", 45)
+    before = provider.authorizations
+    assert ann.on("sales").post("/api/query", json={}).status_code == 200  # no redirect for these
+    assert ann.on("sales").get("/data.json").status_code == 200
+    with websocket(ann.on("sales"), "/stream") as ws:
+        ws.send_text("hi")
+        assert ws.receive_text() == "sales heard hi"
+    assert provider.authorizations == before
+    age(ann.on("sales"), "dashyard", 20)  # now past the hour
+    assert ann.on("sales").get("/data.json").status_code == 401
+
+
+def test_leaving_a_group_at_the_provider_shuts_someone_out_with_no_action_in_dashyard(
+    browser, sales
+):
+    ann = browser(groups=["analysts"])
+    assert ann.visit("sales").status_code == 200
+    ann.person["groups"] = ["marketing"]  # an administrator of the provider moves her
+    assert ann.visit("sales").status_code == 200  # dashyard has not been told yet
+    age(ann.on("sales"), "dashyard", 31)
+    age(ann.on("login"), "dashyard-sso", 31)
+    sales.requests.clear()
+    refused = ann.visit("sales")
+    assert refused.status_code == 403 and "not shared with any group" in refused.text
+    assert sales.requests == []
+
+
+def test_signing_out_ends_the_persons_sessions_on_every_dashboard(
+    browser, admin, on, sales, settings, runner
+):
+    register(admin, dashboard_yaml("ops"))
+    ann, bob = browser(email="ann@example.com"), browser(email="bob@example.com")
+    for person in (ann, bob):
+        person.visit("sales")
+        person.visit("ops")
+    assert ann.on("ops").get("/x").status_code in (200, 503)
+
+    ann.visit("sales", "/_dashyard/logout")
+    assert ann.on("ops").get("/x").status_code == 401  # not only the dashboard she signed out on
+    assert ann.on("admin").get("/api/dashboards").status_code == 401
+    assert bob.on("sales").get("/x").status_code == 200  # nobody else's
+    # Another dashyard process honours it too: it is in the bucket, not in this one's memory.
+    other = create_app(settings, runner)
+    elsewhere = TestClient(other, base_url="http://ops.dash.test", cookies=ann.on("ops").cookies)
+    assert elsewhere.get("/x").status_code == 401
+    # And she can sign in again.
+    assert ann.visit("sales").status_code == 200
+
+
+def test_an_administrator_can_sign_someone_out_everywhere(browser, admin, sales):
+    ann, bob = browser(email="ann@example.com"), browser(email="bob@example.com")
+    ann.visit("sales")
+    bob.visit("sales")
+    with websocket(ann.on("sales"), "/stream") as open_socket:
+        done = admin.post("/api/people/sign-out", json={"email": "Ann@Example.com "})
+        assert done.json() == {"signed_out": "ann@example.com"}
+        assert ann.on("sales").get("/x").status_code == 401
+        assert refused(lambda: websocket(ann.on("sales"), "/stream"))  # no new connections
+        open_socket.send_text("still here")  # one already open is not cut
+        assert open_socket.receive_text() == "sales heard still here"
+    assert bob.on("sales").get("/x").status_code == 200
+    assert admin.post("/api/people/sign-out", json={}).status_code == 422
+    assert on_admin_as_analyst_cannot(admin, ann)
+    events = admin.get("/api/audit").json()
+    assert events[0]["event"] == "sessions.ended" and events[0]["person"] == "ann@example.com"
+    assert ann.visit("sales").status_code == 200  # the provider still lets her in: she can return
+
+
+def on_admin_as_analyst_cannot(admin, ann) -> bool:
+    """Ending sessions is for administrators."""
+    attempt = ann.on("admin").post("/api/people/sign-out", json={"email": "bob@example.com"})
+    return attempt.status_code in (401, 403)
+
+
+def test_the_admin_ui_can_sign_someone_out_everywhere(browser, on, sales):
+    bob = browser(email="bob@example.com")
+    bob.visit("sales")
+    ui = on("admin", groups=["admins"])
+    assert 'action="/people/sign-out"' in ui.get("/", headers=HTML).text
+    done = ui.post("/people/sign-out", data={"email": "bob@example.com"})
+    assert done.status_code == 303
+    after = ui.get(done.headers["location"], headers=HTML)
+    assert "bob@example.com is signed out of every dashboard" in after.text
+    assert bob.on("sales").get("/x").status_code == 401
+    assert ui.get("/api/dashboards").status_code == 200  # the administrator is not
+    analyst = on("admin", groups=["analysts"])
+    assert analyst.post("/people/sign-out", data={"email": "x@example.com"}).status_code == 403

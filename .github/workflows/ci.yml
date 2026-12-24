@@ -5,6 +5,12 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  # The AWS Emulator is installed from AWS's "latest" package, which has no versioned
+  # address to pin and changes often. It has changed behaviour under the tests once
+  # already. Running daily means such a change shows up here, on main, rather than in
+  # whichever pull request happens to come next.
+  schedule:
+    - cron: "17 5 * * *"
 
 permissions:
   contents: read
@@ -45,6 +51,9 @@ jobs:
       # `task test` builds and starts the AWS Emulator with Docker (preinstalled on the
       # runner), then runs pytest against it.
       - run: task test
+      - name: Emulator version
+        if: always()
+        run: docker exec dashyard-aws aws-emulator --version || true
       - name: Emulator logs
         if: failure()
         run: docker compose logs aws

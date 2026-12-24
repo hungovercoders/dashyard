@@ -687,6 +687,15 @@ def test_no_description_in_the_stack_has_a_character_ec2_rejects(template, priva
                         assert set(text) <= allowed, (key, text)
 
 
+def test_one_dashyard_task_unless_more_are_asked_for(template):
+    template.has_resource_properties("AWS::ECS::Service", {"DesiredCount": 1})
+    two = _stack(dashyard_instances="2")
+    two.has_resource_properties("AWS::ECS::Service", {"DesiredCount": 2})
+    for bad in ("0", "two", "50"):
+        with pytest.raises(StackConfigError, match="1 to 4"):
+            _stack(dashyard_instances=bad)
+
+
 # --- optional: dashboards with no route to the internet ---------------------------------
 
 
