@@ -92,6 +92,10 @@ class Settings:
     # A CA certificate file to trust when talking to the provider, for one whose certificate
     # is not signed by a public authority (an in-house Keycloak, the AWS Emulator's Cognito).
     oidc_ca_bundle: str = field(default_factory=lambda: _env("DASHYARD_OIDC_CA_BUNDLE"))
+    # Where to reach the provider, when that is not the issuer's own address: requests for
+    # the issuer's host go here instead, still naming that host. Like AWS_ENDPOINT_URL, and
+    # for the same case: the AWS Emulator standing in for Cognito.
+    oidc_endpoint_url: str = field(default_factory=lambda: _env("DASHYARD_OIDC_ENDPOINT_URL"))
     # "true" if the provider is a Cognito user pool, which names one sign-out parameter
     # differently. Only needed where the issuer's address does not already say so.
     oidc_cognito: bool = field(default_factory=lambda: _env("DASHYARD_OIDC_COGNITO") == "true")

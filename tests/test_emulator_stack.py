@@ -17,6 +17,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import aws_cdk as cdk
 import boto3
@@ -206,14 +207,17 @@ def dashyard(stack, environment, people, settings_for_emulator):
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
-    # The one thing that differs from AWS: where the emulator serves the pool's issuer, and
-    # the private certificate it serves it with.
-    issuer = jwt.decode(people["root"], options={"verify_signature": False})["iss"]
+    # Everything is as its task would get it, the pool's issuer included. The one thing
+    # that differs from AWS is where that issuer is reached (the emulator, which answers for
+    # its host name) and the private certificate it is reached with.
+    assert (
+        settings.oidc_issuer
+        == jwt.decode(people["root"], options={"verify_signature": False})["iss"]
+    )
     settings = dataclasses.replace(
         settings,
-        oidc_issuer=issuer,
+        oidc_endpoint_url=settings_for_emulator.s3_endpoint_url,
         oidc_ca_bundle=str(Path(settings_for_emulator.s3_ca_bundle).resolve()),
-        oidc_cognito=True,
     )
     app = create_app(settings)
     yield app, settings
@@ -353,20 +357,29 @@ def test_a_browser_is_sent_to_the_pools_sign_in_page_and_sign_out_goes_there_too
     login = client(app, "login")
     to_pool = login.get("/login?app=admin&state=s1&next=/", headers=HTML)
     assert to_pool.status_code == 303
-    location = to_pool.headers["location"]
-    assert f"/{stack['name']}/oauth2/authorize?" in location  # the pool's hosted page
-    for expected in (
-        "response_type=code", f"client_id={stack['UserPoolClientId']}", "code_challenge_method=S256",
-        "redirect_uri=https%3A%2F%2Flogin.dash.example.com%2Fauth%2Fcallback",
-    ):  # fmt: skip
-        assert expected in location
+    location = urlsplit(to_pool.headers["location"])
+    assert location.path.endswith("/oauth2/authorize")  # the pool's hosted sign-in
+    assert {
+        k: v[0]
+        for k, v in parse_qs(location.query).items()
+        if k not in ("state", "nonce", "code_challenge")
+    } == {
+        "response_type": "code",
+        "client_id": stack["UserPoolClientId"],
+        "redirect_uri": f"https://login.{DOMAIN}/auth/callback",
+        "scope": "openid email profile",
+        "code_challenge_method": "S256",
+    }
     assert "__Host-dashyard-login-" in to_pool.headers["set-cookie"]
     out = login.get("/logout", headers=HTML)
     assert out.status_code == 303
-    assert (
-        f"/{stack['name']}/logout?client_id={stack['UserPoolClientId']}" in out.headers["location"]
-    )
-    assert "logout_uri=https%3A%2F%2Flogin.dash.example.com%2Fsigned-out" in out.headers["location"]
+    away = urlsplit(out.headers["location"])
+    assert away.path.endswith("/logout")
+    # Cognito's own name for where to come back to, not the standard one.
+    assert parse_qs(away.query) == {
+        "client_id": [stack["UserPoolClientId"]],
+        "logout_uri": [f"https://login.{DOMAIN}/signed-out"],
+    }
 
 
 # --- dashyard in AWS mode -----------------------------------------------------------------

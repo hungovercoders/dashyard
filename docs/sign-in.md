@@ -36,6 +36,7 @@ Then configure dashyard:
 | `DASHYARD_OIDC_CLIENT_ID` | | The client you registered. |
 | `DASHYARD_OIDC_CLIENT_SECRET` | | Only if your provider insists on one. In AWS it would sit in the task definition as plain text; prefer a public client. |
 | `DASHYARD_OIDC_CA_BUNDLE` | | A CA certificate file to trust for a provider with a private certificate (an in-house Keycloak, the AWS Emulator). |
+| `DASHYARD_OIDC_ENDPOINT_URL` | | Where to reach the provider when that is not the issuer's own address. Requests for the issuer's host go here, still naming that host. For the AWS Emulator standing in for Cognito, as `AWS_ENDPOINT_URL` is for the SDKs. |
 | `DASHYARD_OIDC_COGNITO` | | `true` if the provider is a Cognito user pool whose issuer address does not say so; it names one sign-out parameter differently. The stack's own pool needs nothing. |
 | `DASHYARD_OIDC_GROUPS_CLAIM` | `groups` | The ID token claim listing groups (a list, or one string). Cognito: `cognito:groups`. |
 | `DASHYARD_OIDC_SCOPES` | `openid email profile` | Add what your provider needs to release groups. |
