@@ -6,7 +6,7 @@ that file is the whole agreement between your container and dashyard.
 
 ```yaml
 name: sales                      # becomes the subdomain: sales.<apps domain>
-image: 123456789012.dkr.ecr.eu-west-1.amazonaws.com/dashboards:sales
+image: 123456789012.dkr.ecr.eu-west-1.amazonaws.com/dashboards@sha256:e1ae...4c51
 port: 8501                       # the port the container already listens on
 data:                            # S3 locations it may read; nothing else
   - s3://my-bucket/sales/
@@ -32,6 +32,9 @@ env: { REGION_FILTER: "EMEA" }   # plain settings; no secrets in v0
 | `memory` | no | `512` | MiB, and a size Fargate allows for that `cpu` (see below). |
 | `idle_timeout_seconds` | no | `300` | 60-86400. The container is stopped after this long with no request and no open WebSocket. |
 | `always_on` | no | `false` | `true` keeps one container running whether or not anyone is looking. |
+| `keep_warm` | no | `[]` | Times of the week to keep it running without a visitor; see below. |
+| `health_path` | no | | A path starting with `/`. dashyard requests it to decide the container is ready, and only a 2xx or 3xx answer counts. Without it, any answer to `/` counts. |
+| `start_timeout_seconds` | no | `300` | 10-3600. How long the container may take to become ready before it is stopped as failed. |
 | `env` | no | `{}` | Environment variables, as text. Names may not start with `AWS_` or `DASHYARD_`, and may not look like secrets (see below). |
 
 Unknown fields are an error, so a typo is caught rather than ignored.
@@ -48,17 +51,26 @@ Valid sizes (enforced locally too, so what validates on a laptop runs in AWS):
 
 ## What a deployment allows
 
-Two allowlists are set where dashyard is deployed, not in `dashboard.yaml`, and apply to
-everyone: administrators and deploying repositories alike.
+Three settings are made where dashyard is deployed, not in `dashboard.yaml`, and apply
+to everyone: administrators and deploying repositories alike.
 
 | Setting | Limits | Example |
 | --- | --- | --- |
 | `DASHYARD_DATA_BUCKETS` | The buckets `data` may name. | `sales-data,shared-data` |
 | `DASHYARD_IMAGE_REGISTRIES` | Where `image` may come from. | `123456789012.dkr.ecr.eu-west-1.amazonaws.com/dashboards,grafana/` |
+| `DASHYARD_REQUIRE_DIGESTS` | `image` must be named by digest. | `true` |
 
-Both are comma-separated. Empty or `*` means no restriction, which is the default
-locally. The AWS stack always sets both: you must name the data buckets, and images
-default to the stack's own ECR repository only (see [deploying to AWS](deploy-aws.md)).
+The first two are comma-separated allowlists. Empty or `*` means no restriction, which
+is the default locally. The AWS stack always sets both: you must name the data buckets,
+and images default to the stack's own ECR repository only (see
+[deploying to AWS](deploy-aws.md)).
+
+With `DASHYARD_REQUIRE_DIGESTS=true`, an image must end in `@sha256:` and 64 hex digits:
+`.../dashboards@sha256:e1ae...4c51`, or `.../dashboards:sales-1.4@sha256:e1ae...4c51` if
+you want a tag in there for people to read. A tag alone is refused, because a tag can be
+pointed at different code later and a digest cannot: what was registered is exactly what
+runs, every time it starts. `docker push` prints the digest. It is off by default
+locally, where images built in place have no digest, and on by default in the AWS stack.
 
 An image is compared with each registry entry **as it is written**, up to a boundary: the
 entry `example.com/team` allows `example.com/team:v1`, `example.com/team@sha256:...` and
@@ -66,11 +78,11 @@ entry `example.com/team` allows `example.com/team:v1`, `example.com/team@sha256:
 allows everything under it. Docker's shorthand is not expanded: `grafana/` allows
 `grafana/grafana:11` and not `docker.io/grafana/grafana:11`.
 
-Both are checked when a dashboard is registered and again each time it starts, so
-narrowing a list stops dashboards that no longer fit (they show the reason on their admin
+All three are checked when a dashboard is registered and again each time it starts, so
+tightening one stops dashboards that no longer fit (they show the reason on their admin
 page). In AWS the bucket list is also built into the permissions boundary of every
-dashboard's role, so IAM enforces it whatever dashyard does. The registry list is
-enforced by dashyard alone.
+dashboard's role, so IAM enforces it whatever dashyard does. The registry list and the
+digest rule are enforced by dashyard alone.
 
 ## Validation
 
@@ -83,6 +95,7 @@ port: Input should be less than or equal to 65535
 data: 's3://bucket/sales' must end with '/': a location is a folder, so that 'sales/' does not also cover 'sales-private/'
 access.groups: List should have at least 1 item after validation, not 0
 data: the bucket 'payroll' is not one this dashyard lets dashboards read. Allowed: sales-data, shared-data
+image: 'nginx:latest' is named by tag, and a tag can be moved to different code later. This dashyard only runs images named by digest: <repository>@sha256:<64 hex digits> (docker push prints it)
 image: 'nginx:latest' is not from a registry this dashyard runs images from. Allowed: 123456789012.dkr.ecr.eu-west-1.amazonaws.com/dashboards
 env: DB_PASSWORD looks like a secret. dashyard v0 has no secrets management: env values are stored and shown as plain text
 colour: Extra inputs are not permitted
@@ -124,9 +137,12 @@ The rules live in one place, `src/dashyard/contract.py`.
 
 ## What dashyard expects of the container
 
-- It answers HTTP on `port` within five minutes of starting. dashyard decides "ready" by
-  making an HTTP request to `/`; any response counts, whatever its status, and so does a
-  page that is slow to build.
+- It answers HTTP on `port` within five minutes of starting (or `start_timeout_seconds`).
+  dashyard decides "ready" by making an HTTP request to `/`; any response counts, whatever
+  its status, and so does a page that is slow to build. If that is too generous for your
+  app (it answers before it can serve, or `/` is a slow page), set `health_path` to
+  something cheap that says "ready": then only a 2xx or 3xx answer from that path counts.
+  Viewers see the "starting" page until it does.
 - A single request may take up to ten minutes. After that the viewer gets a 504.
 - It serves at `/`.
 - It copes with being stopped at any moment and started again later. With
@@ -134,9 +150,12 @@ The rules live in one place, `src/dashyard/contract.py`.
 - It does not set cookies for a parent domain. dashyard drops any `Set-Cookie` whose
   `Domain` is not the dashboard's own host.
 
-A framework that checks the request's origin itself may need telling it is behind a proxy.
-For Streamlit that is `--server.enableCORS false --server.enableXsrfProtection false`
-(dashyard does those checks), and `$HOME` must be writable.
+Frameworks that check a request's origin themselves normally need no special settings:
+the container sees the same `Host` the browser used, on WebSockets too, so its own checks
+pass. Streamlit runs with its CORS and XSRF protection left on (the example does, file
+uploads included); it only needs `$HOME` to be writable. If a framework compares against
+a fixed address of its own instead, tell it the dashboard's address or switch that check
+off; dashyard has already refused requests from other origins.
 
 ## Life cycle
 
@@ -151,14 +170,35 @@ For Streamlit that is `--server.enableCORS false --server.enableXsrfProtection f
   15 seconds.
 - **Wake on open.** Opening the address of a stopped dashboard starts it.
 - **Failures.** If the container exits, or never answers, the dashboard is `stopped` with
-  an error that is shown on its admin page. Visitors see a short page with a "Try again"
+  an error that is shown on its admin page, along with the last 200 lines the container
+  wrote (also for a running one). That output is for administrators only. Visitors see a short page with a "Try again"
   button rather than the logs. A failed dashboard is not restarted just because someone
   reloads the page.
 - **`always_on`.** dashyard starts it without waiting for a visitor, never stops it for
   being idle, and restarts it after a failure (waiting a minute between attempts).
   Stopping it from the admin UI holds it stopped until someone starts or opens it.
+- **`keep_warm`.** A stopped dashboard takes as long to come back as a container takes to
+  start. To spare people that wait when they are most likely to look, without paying for
+  `always_on`, list the times to keep it up:
+
+  ```yaml
+  keep_warm:
+    - days: [mon, tue, wed, thu, fri]   # left out: every day
+      from: "08:30"                      # in quotes: YAML reads a bare 08:30 as a number
+      to: "18:00"
+      timezone: Europe/London            # left out: UTC
+  ```
+
+  Inside a window dashyard starts it without waiting for a visitor, does not stop it for
+  being idle, and restarts it after a failure, exactly as for `always_on`. Outside every
+  window it scales to zero as usual. A window is within one day; for one that runs past
+  midnight, write two. Daylight saving is followed, because the times are local to
+  `timezone`. dashyard looks every 15 seconds, so a window opens and closes to within
+  that.
 - **Changes.** Saving a changed `dashboard.yaml` stops the running container; the next
-  start uses the new definition.
+  start uses the new definition. If two people edit the same dashboard in the admin UI
+  at once, the second save is refused and says so, rather than overwriting the first. A
+  deploy (the API, the CLI, the GitHub Action) always wins: it means "make it this".
 
 ## Not in the contract yet
 

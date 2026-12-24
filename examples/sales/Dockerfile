@@ -8,5 +8,4 @@ COPY app.py seed.py /app/
 ENV HOME=/tmp
 USER 1000
 EXPOSE 8501
-# enableCORS / enableXsrfProtection off: Streamlit is behind a proxy that does those checks.
-ENTRYPOINT ["streamlit", "run", "/app/app.py", "--server.port", "8501", "--server.address", "0.0.0.0", "--server.headless", "true", "--server.enableCORS", "false", "--server.enableXsrfProtection", "false", "--server.fileWatcherType", "none", "--client.toolbarMode", "minimal", "--browser.gatherUsageStats", "false"]
+ENTRYPOINT ["streamlit", "run", "/app/app.py", "--server.port", "8501", "--server.address", "0.0.0.0", "--server.headless", "true", "--server.fileWatcherType", "none", "--client.toolbarMode", "minimal", "--browser.gatherUsageStats", "false"]

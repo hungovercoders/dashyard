@@ -6,7 +6,7 @@
       {% else %}<span class="status {{ d.status }}">{{ d.status }}</span>{% endif %}
     </dd></div>
     {% if d.started_at %}<div><dt>Started</dt><dd>{{ d.started_at.strftime("%Y-%m-%d %H:%M") }} UTC</dd></div>{% endif %}
-    <div><dt>Stops</dt><dd>{% if d.always_on %}never (always on){% else %}after {{ (d.idle_timeout_seconds / 60) | round(1) | string | replace(".0", "") }} min unused{% endif %}</dd></div>
+    <div><dt>Stops</dt><dd>{% if d.always_on %}never (always on){% elif d.kept_up %}not now (inside a keep-warm window){% else %}after {{ (d.idle_timeout_seconds / 60) | round(1) | string | replace(".0", "") }} min unused{% endif %}</dd></div>
     <div class="actions">
       <a class="button quiet" href="{{ d.url }}" target="_blank" rel="noopener">Open</a>
       {% if d.status == "stopped" %}

@@ -1,6 +1,7 @@
 """The local loop: register a dashboard, open its address, and it is started and proxied."""
 
 import time
+from datetime import UTC, datetime, timedelta
 
 from conftest import HTML, dashboard_yaml, register, websocket
 
@@ -169,6 +170,45 @@ def test_a_container_that_never_answers_is_stopped(admin, on, app, runner, setti
     assert not runner.apps
 
 
+def test_with_a_health_path_only_a_success_from_it_counts_as_ready(admin, on, runner):
+    register(admin, dashboard_yaml(health_path="/healthz"))
+    sales = on("sales")
+    sales.get("/")  # starts it
+    container = runner.app_for("sales")
+    container.statuses["/healthz"] = 503  # up, answering, but not ready yet
+    assert sales.get("/", headers=HTML).status_code == 503
+    assert admin.get("/api/dashboards/sales").json()["status"] == "starting"
+    assert [r["path"] for r in container.requests] == ["/healthz", "/healthz"]  # nothing else
+    container.statuses["/healthz"] = 200
+    assert sales.get("/page").json()["path"] == "/page"
+    assert admin.get("/api/dashboards/sales").json()["status"] == "running"
+
+
+def test_a_health_path_that_never_passes_fails_with_a_message_naming_it(admin, on, app, runner):
+    register(admin, dashboard_yaml(health_path="/healthz", start_timeout_seconds=30))
+    on("sales").get("/")
+    runner.app_for("sales").statuses["/healthz"] = 500
+    instance = app.state.storage.get_instance("sales")
+    assert (instance.health_path, instance.start_timeout_seconds) == ("/healthz", 30)
+    instance.started_at = instance.started_at - timedelta(seconds=25)
+    app.state.storage.put_instance(instance)
+    assert admin.get("/api/dashboards/sales").json()["status"] == "starting"  # 25s: still inside
+    instance.started_at = instance.started_at - timedelta(seconds=10)
+    app.state.storage.put_instance(instance)
+    state = admin.get("/api/dashboards/sales").json()
+    assert state["status"] == "stopped"
+    assert "/healthz on port 8501 did not answer with a success within 30 seconds" in state["error"]
+
+
+def test_without_a_health_path_any_answer_counts_as_before(admin, on, runner):
+    register(admin, dashboard_yaml())
+    sales = on("sales")
+    sales.get("/")
+    runner.app_for("sales").statuses["/"] = 500  # an error page is still "something answers"
+    assert sales.get("/").status_code == 500
+    assert admin.get("/api/dashboards/sales").json()["status"] == "running"
+
+
 def test_reaching_the_backstop_lifetime_is_not_an_error(admin, on, runner, settings):
     register(admin, dashboard_yaml())
     sales = on("sales")
@@ -245,3 +285,110 @@ def test_the_admin_ui_and_api_exist_only_on_the_admin_host(admin, on, app):
     assert on("").get("/_gateway/sales/").status_code == 404
     assert on("evil.example").get("/").status_code == 404
     assert on("").get("/healthz").json() == {"ok": True}
+
+
+def test_the_admin_sees_a_containers_output_while_it_runs_and_after_it_stops(admin, on, runner):
+    register(admin, dashboard_yaml())
+    assert admin.get("/api/dashboards/sales/logs").json()["text"] == ""  # never ran
+    sales = on("sales")
+    sales.get("/")
+    handle = runner.started[0]["instance_id"]
+    runner.output[handle] = [f"line {i}" for i in range(300)]
+    running = admin.get("/api/dashboards/sales/logs").json()
+    assert running["of"] == "the running container"
+    assert running["text"].splitlines()[0] == "line 100" and running["text"].endswith("line 299")
+
+    runner.output[handle].append("Traceback: it all went wrong")
+    runner.states[handle] = RunState(False, 1, "boom")
+    sales.get("/")  # notices it has died, and stops it (which is when Docker forgets its output)
+    assert handle not in runner.output
+    after = admin.get("/api/dashboards/sales/logs").json()
+    assert after["of"] == "the last container that stopped"
+    assert after["text"].endswith("Traceback: it all went wrong")
+
+    admin.delete("/api/dashboards/sales")
+    register(admin, dashboard_yaml())
+    assert admin.get("/api/dashboards/sales/logs").json()["text"] == ""  # not the old one's
+
+
+def test_logs_are_for_administrators_and_never_on_the_viewers_page(admin, on, runner):
+    register(admin, dashboard_yaml())
+    sales = on("sales")
+    sales.get("/")
+    runner.output[runner.started[0]["instance_id"]] = ["customer 4411 owes 9000"]
+    ui = on("admin", groups=["admins"])
+    assert 'hx-get="/dashboards/sales/logs"' in ui.get("/dashboards/sales").text
+    assert "customer 4411 owes 9000" in ui.get("/dashboards/sales/logs").text
+    assert "<script" not in ui.get("/dashboards/sales/logs").text  # a fragment, escaped
+    for client in (on("admin", groups=["analysts"]), on("admin", signed_in=False)):
+        assert client.get("/api/dashboards/sales/logs").status_code in (401, 403)
+        assert client.get("/dashboards/sales/logs").status_code in (401, 403)
+    assert sales.get("/_dashyard/logs").status_code == 404  # no such thing on a dashboard's host
+    assert (
+        "customer 4411" not in sales.get("/dashboards/sales/logs").text
+    )  # that is the container's path
+
+
+def test_logs_that_cannot_be_read_are_reported_not_fatal(admin, on, runner):
+    register(admin, dashboard_yaml())
+    on("sales").get("/")
+    runner.fail_logs = "the log stream has expired"
+    assert "expired" in admin.get("/api/dashboards/sales/logs").json()["problem"]
+    ui = on("admin", groups=["admins"])
+    assert "could not read the logs" in ui.get("/dashboards/sales/logs").text
+    assert admin.post("/api/dashboards/sales/stop").json()["status"] == "stopped"  # still stops
+    assert not runner.apps
+
+
+WORKDAY = [{"days": ["mon"], "from": "08:30", "to": "18:00"}]
+
+
+def next_monday(hour: int) -> float:
+    """That hour (UTC) on the first Monday after today: always in the future, whenever the
+    tests run, so "idle since then" never depends on the calendar."""
+    today = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    monday = today + timedelta(days=7 - today.weekday())
+    return (monday + timedelta(hours=hour)).timestamp()
+
+
+MONDAY_9AM, MONDAY_7PM = next_monday(9), next_monday(19)
+
+
+def test_inside_a_keep_warm_window_it_is_started_and_kept_without_a_visitor(admin, app, runner):
+    register(admin, dashboard_yaml(keep_warm=WORKDAY, idle_timeout_seconds=60))
+    assert app.state.sweep(MONDAY_7PM) == [] and not runner.started  # outside: left alone
+    assert app.state.sweep(MONDAY_9AM) == []
+    assert len(runner.started) == 1  # inside: started with nobody asking
+    assert runner.started[0]["job"].timeout_seconds is not None  # unlike always_on, still bounded
+    assert app.state.sweep(MONDAY_9AM + 3600) == []  # an hour idle, still inside: kept
+    assert admin.get("/api/dashboards/sales").json()["status"] == "running"
+    started = [
+        e
+        for e in admin.get("/api/dashboards/sales/audit").json()
+        if e["event"] == "container.started"
+    ]
+    assert started[0]["who"] == "dashyard, because it is inside a keep_warm window"
+
+
+def test_outside_its_windows_a_keep_warm_dashboard_scales_to_zero_as_usual(
+    admin, on, app, runner, monkeypatch
+):
+    register(admin, dashboard_yaml(keep_warm=WORKDAY, idle_timeout_seconds=60))
+    app.state.sweep(MONDAY_9AM)
+    app.state.usage["sales"]["last"] = MONDAY_9AM  # last used at nine that morning
+    assert app.state.sweep(MONDAY_7PM) == ["sales"]  # the window has closed and nobody is using it
+    assert not runner.apps
+    assert app.state.sweep(MONDAY_7PM + 30) == [] and len(runner.started) == 1  # and it stays down
+    on("sales").get("/")  # a visit outside the window still wakes it
+    assert len(runner.started) == 2
+
+
+def test_a_keep_warm_dashboard_that_crashes_is_restarted_inside_its_window_only(admin, app, runner):
+    register(admin, dashboard_yaml(keep_warm=WORKDAY))
+    app.state.sweep(MONDAY_9AM)
+    runner.states[runner.started[0]["instance_id"]] = RunState(False, 1, "boom")
+    app.state.sweep(MONDAY_7PM)  # noticed outside the window: nothing restarts it
+    assert "boom" in admin.get("/api/dashboards/sales").json()["error"]
+    assert len(runner.started) == 1
+    app.state.sweep(MONDAY_9AM + 7 * 86400)  # the next window opens: it is brought back
+    assert len(runner.started) == 2

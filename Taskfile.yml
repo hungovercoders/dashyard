@@ -106,6 +106,8 @@ tasks:
       - aws ecr get-login-password | docker login --username AWS --password-stdin {{splitList "/" .REPO | first}}
       - docker build {{.DOCKER_BUILD_FLAGS}} --platform linux/amd64 --build-arg BASE_IMAGE={{.BASE_IMAGE}} -t {{.REPO}}:sales examples/sales
       - docker push {{.REPO}}:sales
+      - echo "Use this in dashboard.yaml (the stack only runs images named by digest):"
+      - docker inspect --format '{{"{{"}}index .RepoDigests 0{{"}}"}}' {{.REPO}}:sales
 
   verify-aws:
     desc: "Check a real deployment end to end: task verify-aws -- --data s3://your-bucket/some/folder/ (needs DASHYARD_TOKEN)"

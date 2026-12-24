@@ -12,7 +12,7 @@ is looking.
 
 ```yaml
 name: sales                      # becomes the address: sales.<your apps domain>
-image: 123456789012.dkr.ecr.eu-west-1.amazonaws.com/dashboards:sales
+image: 123456789012.dkr.ecr.eu-west-1.amazonaws.com/dashboards@sha256:e1ae...4c51
 port: 8501                       # the port the container already listens on
 data:
   - s3://my-bucket/sales/        # the only S3 it can read
@@ -75,9 +75,12 @@ One small FastAPI app. The `Host` header decides which part of it answers:
   dashboard's pages make to another.
 - **Each dashboard reads only its own data.** In AWS it runs with an IAM role of its own
   that can read its declared S3 locations and nothing else.
-- **The deployment decides what is allowed at all.** Two allowlists, set at deploy time,
-  say which buckets any dashboard may read and which registries images may come from.
-  Nobody can register a dashboard outside them.
+- **What happens is written down.** Sign-ins, refusals, registrations, deploys, and
+  every container start and stop go to an audit log in the same bucket.
+- **The deployment decides what is allowed at all.** Set at deploy time: which buckets
+  any dashboard may read, which registries images may come from, and whether images must
+  be named by digest (in AWS they must, by default). Nobody can register a dashboard
+  outside that.
 
 ## Documentation
 
@@ -103,9 +106,11 @@ v0 leaves these out on purpose:
 
 - **Secrets management.** `env` is for plain settings; values are stored and shown as
   text. A dashboard that needs a password or API key has nowhere safe to get one.
-- **Private networking and egress controls.** Tasks run in public subnets with public IP
-  addresses and open egress. Nothing can connect in, but a container can call out
-  anywhere.
+- **Egress controls by default.** Out of the box, tasks run in public subnets with
+  public addresses and open egress: nothing can connect in, but a container can call out
+  anywhere. `-c private_dashboards=true` puts them in subnets with no route out; it is
+  written and tested against the template, not yet run in a real account, and has a
+  fixed monthly cost.
 - **Multi-tenant hosting.** One organisation per deployment.
 - **Public (unauthenticated) dashboards.** Every dashboard needs `access.groups`.
 - **Autoscaling beyond one instance.** One container per dashboard, and one instance of
@@ -113,8 +118,7 @@ v0 leaves these out on purpose:
 - **Custom domains per dashboard.** Addresses are always `<name>.<apps domain>`.
 - **Usage metering.**
 
-Also not there: a logs view in the admin UI (use `docker logs` locally, CloudWatch in
-AWS), a confidential OIDC client (use a public client with PKCE), and signing people out
+Also not there: a confidential OIDC client (use a public client with PKCE), and signing people out
 of every dashboard at once.
 
 ## Status

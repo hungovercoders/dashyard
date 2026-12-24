@@ -15,6 +15,7 @@
 </div>
 {% endif %}
 <form method="post" action="/deployers">
+  {% if version %}<input type="hidden" name="version" value="{{ version }}">{% endif %}
   <div class="card"><textarea name="yaml" aria-label="allowlist" spellcheck="false"
     placeholder="sales:&#10;  - repository: my-org/sales-dashboard&#10;    ref: refs/heads/main">{{ yaml_text }}</textarea></div>
   <p class="actions" style="margin-top: 14px"><button>Save</button>

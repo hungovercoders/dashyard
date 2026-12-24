@@ -41,12 +41,61 @@ def test_a_request_racing_a_removal_does_not_start_an_orphan_container(admin, on
 # --- names from the Host header ------------------------------------------------------
 
 
-def test_unknown_hosts_cannot_grow_the_cache_without_bound(app, on):
+def count_s3_calls(app, monkeypatch) -> list[str]:
+    """Record every call dashyard makes to its bucket from here on."""
+    calls: list[str] = []
+    s3 = app.state.storage.s3
+    for operation in ("get_object", "put_object", "list_objects_v2", "get_paginator"):
+        real = getattr(s3, operation)
+
+        def spy(*args, _real=real, _operation=operation, **kwargs):
+            calls.append(_operation)
+            return _real(*args, **kwargs)
+
+        monkeypatch.setattr(s3, operation, spy)
+    return calls
+
+
+def test_requests_for_unknown_hosts_cost_no_s3_calls_and_no_memory(app, admin, on, monkeypatch):
+    register(admin, dashboard_yaml("sales"))
+    calls = count_s3_calls(app, monkeypatch)
     client = on("x", signed_in=False)
     for i in range(SPEC_CACHE_SIZE + 300):
         host = f"h{i}-{uuid.uuid4().hex[:6]}.{DOMAIN}"
         assert client.get("/", headers={"Host": host}).status_code == 404
+    assert (
+        client.get(
+            "/login?app=nothing-here&state=s", headers={"Host": f"login.{DOMAIN}"}
+        ).status_code
+        == 404
+    )
+    assert calls == []  # not one, however many names are tried
     assert len(app.state.specs) <= SPEC_CACHE_SIZE
+    assert on("sales").get("/").status_code == 503  # a real one is still found (and starts)
+
+
+def test_a_dashboard_is_reachable_the_moment_it_is_registered_and_gone_when_removed(admin, on):
+    assert on("fresh").get("/").status_code == 404
+    register(admin, dashboard_yaml("fresh"))
+    assert on("fresh").get("/").status_code == 503  # starting
+    admin.delete("/api/dashboards/fresh")
+    assert on("fresh").get("/").status_code == 404
+
+
+def test_a_dashboard_registered_by_another_dashyard_is_found_within_a_sweep_interval(
+    settings, runner, admin, app, on, monkeypatch
+):
+    other = create_app(settings, runner)  # started before the dashboard exists
+    register(admin, dashboard_yaml("sales"))
+    client = TestClient(other, base_url=f"http://sales.{DOMAIN}", cookies=on("sales").cookies)
+    assert client.get("/").status_code == 404  # it listed a moment ago and does not ask again yet
+    calls = count_s3_calls(other, monkeypatch)
+    later = time.time() + 16
+    monkeypatch.setattr("dashyard.app.time.time", lambda: later)
+    assert client.get("/").status_code == 503
+    for i in range(50):  # and a flood of unknown names right after still lists at most once
+        client.get("/", headers={"Host": f"nope{i}.{DOMAIN}"})
+    assert calls.count("get_paginator") == 1
 
 
 # --- two dashyards side by side, as during a deploy of dashyard itself -----------------
@@ -296,3 +345,48 @@ def test_a_dashboard_registered_before_the_allowlists_narrowed_does_not_start(
     api = TestClient(stricter, base_url=f"http://admin.{DOMAIN}", headers=dict(admin.headers))
     error = api.get("/api/dashboards/sales").json()["error"]
     assert "no longer allowed here" in error and "'anything'" in error and "old.example" in error
+
+
+def test_where_digests_are_required_a_tag_is_refused_and_the_digest_is_what_runs(
+    settings, storage, runner, provider, github
+):
+    app = create_app(dataclasses.replace(settings, require_digests=True), runner)
+    api = TestClient(app, base_url=f"http://admin.{DOMAIN}", follow_redirects=False)
+    api.headers["Authorization"] = f"Bearer {provider.id_token(groups=['admins'])}"
+    digest = "sha256:" + "ab" * 32
+
+    by_tag = register(api, dashboard_yaml("sales", image="repo/sales:latest"))  # even an admin
+    assert by_tag.status_code == 422 and "named by digest" in by_tag.json()["errors"][0]
+    api.put("/api/deployers", content="sales:\n  - repository: my-org/sales\n")
+    token = github.id_token(
+        aud=f"http://admin.{DOMAIN}",
+        repository="my-org/sales",
+        ref="refs/heads/main",
+        repository_id="1",
+    )
+    ci = TestClient(
+        app, base_url=f"http://admin.{DOMAIN}", headers={"Authorization": f"Bearer {token}"}
+    )
+    assert register(ci, dashboard_yaml("sales", image="repo/sales:abc123")).status_code == 422
+    assert register(ci, dashboard_yaml("sales", image=f"repo/sales@{digest}")).status_code == 201
+
+    api.post("/api/dashboards/sales/start")
+    assert runner.started[0]["job"].image == f"repo/sales@{digest}"  # passed on exactly
+    ui = TestClient(app, base_url=f"http://admin.{DOMAIN}", headers=dict(api.headers))
+    assert "named by digest" in ui.get("/register").text
+
+
+def test_a_dashboard_registered_by_tag_stops_starting_once_digests_are_required(
+    settings, storage, runner, admin, on
+):
+    register(admin, dashboard_yaml("sales", image="repo/sales:latest"))
+    strict = create_app(dataclasses.replace(settings, require_digests=True), runner)
+    sales = TestClient(
+        strict,
+        base_url=f"http://sales.{DOMAIN}",
+        cookies=on("sales").cookies,
+        follow_redirects=False,
+    )
+    assert sales.get("/", headers=HTML).status_code == 503 and runner.started == []
+    api = TestClient(strict, base_url=f"http://admin.{DOMAIN}", headers=dict(admin.headers))
+    assert "named by tag" in api.get("/api/dashboards/sales").json()["error"]

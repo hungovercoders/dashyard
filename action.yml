@@ -29,8 +29,11 @@ inputs:
 
 outputs:
   image:
-    description: The image that was pushed and deployed
+    description: The image that was pushed and deployed, by digest (repository@sha256:...)
     value: ${{ steps.build.outputs.image }}
+  tag:
+    description: The tag the same image was pushed under (repository:name-commit)
+    value: ${{ steps.build.outputs.tag }}
 
 runs:
   using: composite
@@ -51,7 +54,12 @@ runs:
         image="$REPOSITORY:${name:-dashboard}-${GITHUB_SHA::12}"
         docker build --platform linux/amd64 -t "$image" "$CONTEXT"
         docker push "$image"
-        echo "image=$image" >> "$GITHUB_OUTPUT"
+        # Deploy what was just pushed by its digest, not by the tag: the tag could be moved
+        # later, the digest names exactly this image.
+        digest=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$image" | grep -F "$REPOSITORY@sha256:" | head -1)
+        if [ -z "$digest" ]; then echo "could not find the digest of $image after pushing it" >&2; exit 1; fi
+        echo "image=$digest" >> "$GITHUB_OUTPUT"
+        echo "tag=$image" >> "$GITHUB_OUTPUT"
     - shell: bash
       env:
         DASHYARD_URL: ${{ inputs.dashyard-url }}

@@ -1,5 +1,7 @@
 """dashboard.yaml is validated up front, and every problem is reported at once."""
 
+from datetime import UTC, datetime
+
 import pytest
 from conftest import dashboard_yaml, register
 
@@ -145,6 +147,43 @@ def test_bucket_and_registry_problems_are_reported_together():
     assert [f.split(":")[0] for f in found] == ["data", "data", "image"]
 
 
+DIGEST = "sha256:" + "0123456789abcdef" * 4
+
+
+@pytest.mark.parametrize(
+    "image, pinned",
+    [
+        (f"{ECR}@{DIGEST}", True),
+        (f"{ECR}:sales-abc123@{DIGEST}", True),  # a tag for people, the digest for the runner
+        (f"{ECR}:sales-abc123", False),
+        (f"{ECR}:latest", False),
+        (ECR, False),
+        (f"{ECR}@sha256:abc123", False),  # not a whole digest
+        (f"{ECR}@{DIGEST.upper()}", False),
+        (f"{ECR}@md5:{'0' * 32}", False),
+        (f"{ECR}:sha256-{'0' * 64}", False),  # a tag that only looks like one
+        (f"{ECR}@{DIGEST}-extra", False),
+    ],
+)
+def test_images_must_be_named_by_digest_where_that_is_required(image, pinned):
+    policy = Policy(require_digest=True)
+    if pinned:
+        assert parse_dashboard(dashboard_yaml(image=image), policy).image == image
+    else:
+        found = errors(dashboard_yaml(image=image), policy)
+        assert "only runs images named by digest" in found[0] and "@sha256:" in found[0]
+    assert parse_dashboard(dashboard_yaml(image=image), Policy()).image == image  # not required
+
+
+def test_a_digest_does_not_excuse_the_registry_allowlist():
+    policy = Policy(image_registries=(ECR,), require_digest=True)
+    assert parse_dashboard(dashboard_yaml(image=f"{ECR}@{DIGEST}"), policy)
+    found = errors(dashboard_yaml(image=f"evil.example/miner@{DIGEST}"), policy)
+    assert len(found) == 1 and "registry" in found[0]
+    both = errors(dashboard_yaml(image="evil.example/miner:latest"), policy)
+    assert len(both) == 2  # wrong registry, and not pinned
+
+
 def test_an_allowlist_setting_of_nothing_or_a_star_means_anything():
     assert Policy.allowlist("") is None and Policy.allowlist(" * ") is None
     assert Policy.allowlist("a, b ,,c") == ("a", "b", "c")
@@ -174,6 +213,91 @@ def test_env_is_plain_settings_only():
     assert errors(dashboard_yaml(env={"FLAG": True}))  # quote it: a container only sees text
 
 
+def test_health_path_and_start_timeout():
+    spec = parse_dashboard(dashboard_yaml(health_path="/_stcore/health", start_timeout_seconds=60))
+    assert (spec.health_path, spec.start_timeout_seconds) == ("/_stcore/health", 60)
+    plain = parse_dashboard(dashboard_yaml())
+    assert (plain.health_path, plain.start_timeout_seconds) == (None, None)
+    assert parse_dashboard(dashboard_yaml(health_path="/health?full=1")).health_path
+    for bad in ("health", "http://evil.example/x", "/a b", ""):
+        assert errors(dashboard_yaml(health_path=bad))[0].startswith("health_path:"), bad
+    assert errors(dashboard_yaml(start_timeout_seconds=5))[0].startswith("start_timeout_seconds:")
+    assert errors(dashboard_yaml(start_timeout_seconds=99999))
+
+
 def test_not_yaml_and_not_a_mapping():
     assert "not valid YAML" in errors("name: [unclosed")[0]
     assert "must be a mapping" in errors("- just\n- a list")[0]
+
+
+def moment(text: str) -> datetime:
+    return datetime.fromisoformat(text).replace(tzinfo=UTC)
+
+
+def test_keep_warm_windows():
+    spec = parse_dashboard(
+        dashboard_yaml(
+            keep_warm=[
+                {
+                    "days": ["mon", "tue", "wed", "thu", "fri"],
+                    "from": "08:30",
+                    "to": "18:00",
+                    "timezone": "Europe/London",
+                },
+                {"days": ["sat"], "from": "10:00", "to": "12:00"},
+            ]
+        )
+    )
+    # Winter: London is on UTC. 2026-12-14 is a Monday.
+    assert not spec.kept_up(moment("2026-12-14T08:29:59"))
+    assert spec.kept_up(moment("2026-12-14T08:30:00"))
+    assert spec.kept_up(moment("2026-12-14T17:59:59"))
+    assert not spec.kept_up(moment("2026-12-14T18:00:00"))
+    assert not spec.kept_up(moment("2026-12-13T12:00:00"))  # Sunday
+    assert spec.kept_up(moment("2026-12-19T11:00:00")) and not spec.kept_up(
+        moment("2026-12-19T12:00:00")
+    )
+    # Summer: London is an hour ahead of UTC, so 08:30 there is 07:30 UTC. 2026-06-15 is a Monday.
+    assert spec.kept_up(moment("2026-06-15T07:30:00")) and not spec.kept_up(
+        moment("2026-06-15T07:29:00")
+    )
+    assert not spec.kept_up(moment("2026-06-15T17:00:00"))  # 18:00 in London
+    # Late on a Friday in New York is already Saturday in UTC: the day is the local one.
+    ny = parse_dashboard(
+        dashboard_yaml(
+            keep_warm=[
+                {"days": ["fri"], "from": "20:00", "to": "23:00", "timezone": "America/New_York"}
+            ]
+        )
+    )
+    assert ny.kept_up(moment("2026-12-19T02:00:00")) and not ny.kept_up(
+        moment("2026-12-18T02:00:00")
+    )
+
+    assert not parse_dashboard(dashboard_yaml()).kept_up(moment("2026-12-14T09:00:00"))
+    assert parse_dashboard(dashboard_yaml(always_on=True)).kept_up(moment("2026-12-13T03:00:00"))
+    every_day = parse_dashboard(dashboard_yaml(keep_warm=[{"from": "00:00", "to": "23:59"}]))
+    assert every_day.kept_up(moment("2026-12-13T03:00:00"))
+
+
+@pytest.mark.parametrize(
+    "window, problem",
+    [
+        ({"from": "18:00", "to": "08:30"}, "earlier than 'to'"),
+        ({"from": "09:00", "to": "09:00"}, "earlier than 'to'"),
+        ({"from": "9:00", "to": "18:00"}, "keep_warm.0.from"),
+        ({"from": "09:00", "to": "24:00"}, "keep_warm.0.to"),
+        ({"from": "09:00"}, "keep_warm.0.to"),
+        ({"from": "09:00", "to": "18:00", "timezone": "Mars/Olympus"}, "not a time zone"),
+        ({"from": "09:00", "to": "18:00", "days": ["monday"]}, "keep_warm.0.days"),
+        ({"from": "09:00", "to": "18:00", "days": []}, "keep_warm.0.days"),
+        ({"from": "09:00", "to": "18:00", "until": "x"}, "until"),
+    ],
+)
+def test_keep_warm_mistakes_are_explained(window, problem):
+    assert problem in "\n".join(errors(dashboard_yaml(keep_warm=[window])))
+
+
+def test_an_unquoted_time_is_explained_rather_than_misread():
+    text = "name: a\nimage: a:1\nport: 80\naccess: {groups: [g]}\nkeep_warm:\n  - from: 08:30\n    to: 18:00\n"
+    assert 'write times in quotes, like "08:30"' in "\n".join(errors(text))

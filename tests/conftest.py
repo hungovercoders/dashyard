@@ -41,6 +41,7 @@ class FakeApp:
         self.env = env
         self.requests: list[dict] = []
         self.set_cookies: list[str] = []
+        self.statuses: dict[str, int] = {}  # path -> the status to answer it with
         name = env["DASHYARD_NAME"]
 
         async def app(scope, receive, send):
@@ -68,12 +69,14 @@ class FakeApp:
                 self.requests.append(seen)
                 out = [(b"content-type", b"application/json")]
                 out += [(b"set-cookie", c.encode()) for c in self.set_cookies]
-                await send({"type": "http.response.start", "status": 200, "headers": out})
+                status = self.statuses.get(scope["path"], 200)
+                await send({"type": "http.response.start", "status": status, "headers": out})
                 payload = json.dumps({"app": name, **seen}).encode()
                 await send({"type": "http.response.body", "body": payload})
 
         self.socket = socket.socket()
         self.socket.bind(("127.0.0.1", 0))
+        self.socket.listen()  # from this moment: a request made before the server is up waits
         self.port = self.socket.getsockname()[1]
         config = uvicorn.Config(app, log_level="error", lifespan="off")
         self.server = uvicorn.Server(config)
@@ -94,6 +97,8 @@ class FakeRunner:
         self.apps: dict[str, FakeApp] = {}
         self.app_ready = True
         self.fail_start: str | None = None
+        self.output: dict[str, list[str]] = {}  # handle -> the lines its container wrote
+        self.fail_logs: str | None = None
 
     def prepare(self, job):
         self.prepared.append(job)
@@ -116,7 +121,13 @@ class FakeRunner:
         app = self.apps.get(handle)
         return f"127.0.0.1:{app.port}" if app and self.app_ready else None
 
+    def logs(self, handle, lines=200):
+        if self.fail_logs:
+            raise RuntimeError(self.fail_logs)
+        return "\n".join(self.output.get(handle, [])[-lines:])
+
     def stop(self, handle):
+        self.output.pop(handle, None)  # as with Docker: its output goes when it does
         app = self.apps.pop(handle, None)
         if app:
             app.close()
@@ -287,9 +298,16 @@ def storage(settings) -> Storage:
             f"AWS emulator not reachable at {settings.s3_endpoint_url} ({e}). Run `task emulator`."
         )
     yield storage
-    for obj in storage.s3.list_objects_v2(Bucket=storage.bucket).get("Contents", []):
-        storage.s3.delete_object(Bucket=storage.bucket, Key=obj["Key"])
-    storage.s3.delete_bucket(Bucket=storage.bucket)
+    # Audit records are written in the background, so one can land while this empties the
+    # bucket: empty it until it stays empty.
+    for _ in range(20):
+        for obj in storage.s3.list_objects_v2(Bucket=storage.bucket).get("Contents", []):
+            storage.s3.delete_object(Bucket=storage.bucket, Key=obj["Key"])
+        try:
+            storage.s3.delete_bucket(Bucket=storage.bucket)
+            break
+        except storage.s3.exceptions.ClientError:
+            time.sleep(0.1)
 
 
 @pytest.fixture
@@ -302,7 +320,9 @@ def runner() -> FakeRunner:
 
 @pytest.fixture
 def app(settings, storage, runner):
-    return create_app(settings, runner)
+    app = create_app(settings, runner)
+    yield app
+    app.state.audit_flush()
 
 
 @pytest.fixture
@@ -334,6 +354,15 @@ def admin(on, provider) -> TestClient:
 def browser(app, provider):
     """browser(groups=[...]) -> a Browser nobody has signed in with yet."""
     return lambda **who: Browser(app, provider, **who)
+
+
+@pytest.fixture
+def sales_ready(admin, on, runner):
+    """The 'sales' dashboard, registered and running."""
+    register(admin, dashboard_yaml("sales"))
+    on("sales").get("/")
+    assert on("sales").get("/").status_code == 200
+    return runner.app_for("sales")
 
 
 @pytest.fixture

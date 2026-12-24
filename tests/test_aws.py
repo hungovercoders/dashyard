@@ -81,6 +81,17 @@ def test_the_stack_has_what_dashyard_needs(template):
     assert not any("SECRET" in name for name in environment)  # no secrets in the template
 
 
+def test_the_audit_log_is_kept_a_year(template):
+    template.has_resource_properties(
+        "AWS::S3::Bucket",
+        {
+            "LifecycleConfiguration": {
+                "Rules": [{"Prefix": "audit/", "ExpirationInDays": 365, "Status": "Enabled"}]
+            }
+        },
+    )
+
+
 def test_dashboard_tasks_accept_connections_from_dashyard_only(template):
     groups = template.find_resources("AWS::EC2::SecurityGroup")
     dashboards = next(
@@ -123,6 +134,16 @@ def test_the_allowlists_reach_dashyard_and_default_to_the_stacks_own_registry(te
     environment = _environment(Template.from_stack(DashyardStack(cdk.App(), "dashyard", **more)))
     joined = str(environment["DASHYARD_IMAGE_REGISTRIES"])
     assert "Dashboards" in joined and "public.ecr.aws/my-org/,grafana/" in joined
+
+
+def test_digests_are_required_unless_switched_off_at_deploy_time(template):
+    assert _environment(template)["DASHYARD_REQUIRE_DIGESTS"] == "true"
+    off = Template.from_stack(
+        DashyardStack(cdk.App(), "dashyard", **{**CONFIG, "require_digests": "false"})
+    )
+    assert _environment(off)["DASHYARD_REQUIRE_DIGESTS"] == "false"
+    with pytest.raises(StackConfigError, match="true or false"):
+        DashyardStack(cdk.App(), "dashyard", **{**CONFIG, "require_digests": "no"})
 
 
 def test_any_bucket_or_registry_has_to_be_asked_for_by_name(template):
@@ -329,16 +350,33 @@ class FakeEcs:
         self.stopped.append(task)
 
 
+class FakeLogs:
+    class exceptions:  # noqa: N801
+        class ResourceNotFoundException(Exception):
+            pass
+
+    def __init__(self):
+        self.streams: dict[tuple[str, str], list[str]] = {}
+        self.asked: list[dict] = []
+
+    def get_log_events(self, **kwargs):
+        self.asked.append(kwargs)
+        key = (kwargs["logGroupName"], kwargs["logStreamName"])
+        if key not in self.streams:
+            raise self.exceptions.ResourceNotFoundException()
+        return {"events": [{"message": m} for m in self.streams[key][-kwargs["limit"] :]]}
+
+
 @pytest.fixture
 def fargate(monkeypatch):
     settings = Settings(
         mode="aws", oidc_issuer="https://id.example.com", oidc_client_id="dashyard",
         account_id="111122223333", ecs_cluster="cluster", task_template="template",
         subnets="subnet-a,subnet-b", dashboard_security_group="sg-dashboards",
-        dashboard_boundary_arn=BOUNDARY,
+        dashboard_boundary_arn=BOUNDARY, dashboard_log_group="/dashyard/dashboards",
     )  # fmt: skip
     monkeypatch.setattr("dashyard.runner.time.sleep", lambda _: None)
-    return FargateRunner(settings, ecs=FakeEcs(), iam=FakeIam())
+    return FargateRunner(settings, ecs=FakeEcs(), iam=FakeIam(), cloudwatch=FakeLogs())
 
 
 JOB = Job(
@@ -429,6 +467,24 @@ def test_address_poll_and_stop(fargate):
     assert fargate.poll("arn:task/unknown").gone
 
 
+def test_logs_come_from_the_tasks_own_stream(fargate):
+    handle = "arn:aws:ecs:eu-west-1:111122223333:task/cluster/0123456789abcdef"
+    assert fargate.logs(handle) == ""  # nothing written yet: not an error
+    stream = ("/dashyard/dashboards", "dashboard/dashboard/0123456789abcdef")
+    fargate.cloudwatch.streams[stream] = [f"line {i}\n" for i in range(10)]
+    assert fargate.logs(handle, lines=3) == "line 7\nline 8\nline 9"
+    asked = fargate.cloudwatch.asked[-1]
+    assert (asked["limit"], asked["startFromHead"]) == (3, False)
+
+
+def test_dashyard_may_read_the_dashboards_log_group_and_no_other(template):
+    statements = _statements(template, "DashyardTaskDefTaskRole")
+    logs = [s for s in statements if "logs:GetLogEvents" in json.dumps(s["Action"])]
+    assert len(logs) == 1 and logs[0]["Action"] == "logs:GetLogEvents"
+    assert "DashboardLogs" in json.dumps(logs[0]["Resource"]) and logs[0]["Resource"] != "*"
+    assert "DashboardLogs" in json.dumps(_environment(template)["DASHYARD_DASHBOARD_LOG_GROUP"])
+
+
 def test_the_app_prepares_on_register_and_forgets_on_delete(admin, runner):
     from conftest import dashboard_yaml, register
 
@@ -440,3 +496,168 @@ def test_the_app_prepares_on_register_and_forgets_on_delete(admin, runner):
     assert runner.prepared[1].data == ("s3://some-data/other/",)
     admin.delete("/api/dashboards/sales")
     assert runner.forgotten == ["sales"]
+
+
+# --- optional: the role GitHub Actions pushes images with --------------------------------
+
+
+def _stack(**changes) -> Template:
+    return Template.from_stack(DashyardStack(cdk.App(), "dashyard", **{**CONFIG, **changes}))
+
+
+def test_without_asking_there_is_no_github_role_and_no_private_networking(template):
+    template.resource_count_is("AWS::IAM::OIDCProvider", 0)
+    template.resource_count_is("AWS::EC2::VPCEndpoint", 0)
+    assert not [k for k in template.find_resources("AWS::IAM::Role") if "GitHub" in k]
+    assert "GitHubPushRoleArn" not in template.find_outputs("*")
+    assert _environment(template)["DASHYARD_ASSIGN_PUBLIC_IP"] == "true"
+    assert template.find_outputs("DashboardsPrivate")["DashboardsPrivate"]["Value"] == "false"
+
+
+def test_the_github_push_role_trusts_exactly_the_named_repositories():
+    template = _stack(github_repositories="my-org/sales-dashboard, my-org/ops")
+    template.resource_count_is("AWS::IAM::OIDCProvider", 1)
+    roles = template.find_resources("AWS::IAM::Role")
+    role = next(v for k, v in roles.items() if "GitHubPushRole" in k)
+    trust = role["Properties"]["AssumeRolePolicyDocument"]["Statement"]
+    assert len(trust) == 1 and trust[0]["Action"] == "sts:AssumeRoleWithWebIdentity"
+    assert "GitHubOidc" in json.dumps(trust[0]["Principal"]["Federated"])
+    assert trust[0]["Condition"] == {
+        "StringEquals": {"token.actions.githubusercontent.com:aud": "sts.amazonaws.com"},
+        "StringLike": {
+            "token.actions.githubusercontent.com:sub": [
+                "repo:my-org/sales-dashboard:*",
+                "repo:my-org/ops:*",
+            ]
+        },
+    }
+    statements = _statements(template, "GitHubPushRole")
+    for statement in statements:
+        actions = (
+            statement["Action"] if isinstance(statement["Action"], list) else [statement["Action"]]
+        )
+        assert all(a.startswith("ecr:") for a in actions), actions  # ECR, and nothing else
+        if actions != ["ecr:GetAuthorizationToken"]:  # that one cannot be limited to a repository
+            assert (
+                "Dashboards" in json.dumps(statement["Resource"]) and statement["Resource"] != "*"
+            )
+    granted = {
+        a
+        for s in statements
+        for a in (s["Action"] if isinstance(s["Action"], list) else [s["Action"]])
+    }
+    assert "ecr:PutImage" in granted
+    assert not granted & {
+        "ecr:BatchGetImage",
+        "ecr:GetDownloadUrlForLayer",
+        "ecr:*",
+        "ecr:DeleteRepository",
+    }
+    assert "GitHubPushRole" in json.dumps(template.find_outputs("GitHubPushRoleArn"))
+
+
+def test_an_existing_github_provider_is_used_rather_than_created():
+    arn = "arn:aws:iam::111122223333:oidc-provider/token.actions.githubusercontent.com"
+    template = _stack(github_repositories="my-org/ops", github_oidc_provider_arn=arn)
+    template.resource_count_is("AWS::IAM::OIDCProvider", 0)
+    role = next(
+        v for k, v in template.find_resources("AWS::IAM::Role").items() if "GitHubPushRole" in k
+    )
+    assert role["Properties"]["AssumeRolePolicyDocument"]["Statement"][0]["Principal"] == {
+        "Federated": arn
+    }
+
+
+@pytest.mark.parametrize("repositories", ["my-org/*", "*/ops", "my-org", "my-org/a/b", "*"])
+def test_the_github_role_cannot_be_opened_to_a_whole_owner(repositories):
+    with pytest.raises(StackConfigError, match="not owner/name"):
+        _stack(github_repositories=repositories)
+
+
+# --- optional: dashboards with no route to the internet ---------------------------------
+
+
+@pytest.fixture(scope="module")
+def private() -> Template:
+    return _stack(private_dashboards="true")
+
+
+def test_private_dashboards_run_in_subnets_with_no_route_out(private):
+    subnets = private.find_resources("AWS::EC2::Subnet")
+    isolated = [k for k in subnets if "dashboards" in k]
+    assert len(isolated) == 2
+    # Not one route from those subnets' route tables: nothing leads to an internet or NAT gateway.
+    tables = {
+        a["Properties"]["RouteTableId"]["Ref"]
+        for k, a in private.find_resources("AWS::EC2::SubnetRouteTableAssociation").items()
+        if "dashboards" in k
+    }
+    assert len(tables) == 2
+    for route in private.find_resources("AWS::EC2::Route").values():
+        assert route["Properties"]["RouteTableId"]["Ref"] not in tables
+    private.resource_count_is("AWS::EC2::NatGateway", 0)
+
+    environment = _environment(private)
+    assert environment["DASHYARD_ASSIGN_PUBLIC_IP"] == "false"
+    assert all(name in json.dumps(environment["DASHYARD_SUBNETS"]) for name in isolated)
+    assert "public" not in json.dumps(environment["DASHYARD_SUBNETS"]).lower()
+    assert private.find_outputs("DashboardsPrivate")["DashboardsPrivate"]["Value"] == "true"
+
+
+def test_private_dashboards_reach_only_ecr_logs_and_the_allowed_buckets(private):
+    endpoints = private.find_resources("AWS::EC2::VPCEndpoint")
+    services = sorted(json.dumps(e["Properties"]["ServiceName"]) for e in endpoints.values())
+    assert len(endpoints) == 4
+    for wanted in (".ecr.api", ".ecr.dkr", ".logs", ".s3"):
+        assert any(wanted in s for s in services), (wanted, services)
+    gateway = next(e for e in endpoints.values() if e["Properties"]["VpcEndpointType"] == "Gateway")
+    statements = gateway["Properties"]["PolicyDocument"]["Statement"]
+    data, layers = statements
+    assert sorted(data["Action"]) == ["s3:GetBucketLocation", "s3:GetObject", "s3:ListBucket"]
+    assert data["Resource"] == [
+        "arn:aws:s3:::sales-data",
+        "arn:aws:s3:::sales-data/*",
+        "arn:aws:s3:::shared-data",
+        "arn:aws:s3:::shared-data/*",
+    ]
+    assert layers["Action"] == "s3:GetObject" and "starport-layer-bucket" in json.dumps(
+        layers["Resource"]
+    )
+    # Nothing can be written to S3 through it, to any bucket, with any credentials.
+    assert "Put" not in json.dumps(statements) and '"*"' not in json.dumps(
+        [s["Resource"] for s in statements]
+    )
+
+
+def test_the_sidecar_image_comes_from_this_account_when_dashboards_are_private(private, template):
+    def sidecar_image(t: Template) -> str:
+        for definition in t.find_resources("AWS::ECS::TaskDefinition").values():
+            for container in definition["Properties"]["ContainerDefinitions"]:
+                if container["Name"] == "timeout":
+                    return json.dumps(container["Image"])
+        raise AssertionError("no timeout container")
+
+    assert "public.ecr.aws" in sidecar_image(template)
+    assert "public.ecr.aws" not in sidecar_image(private) and "dkr.ecr" in sidecar_image(private)
+
+
+def test_private_dashboards_cannot_be_combined_with_other_registries_or_any_bucket_policy():
+    with pytest.raises(StackConfigError, match="cannot be combined"):
+        _stack(private_dashboards="true", image_registries="grafana/")
+    with pytest.raises(StackConfigError, match="true or false"):
+        _stack(private_dashboards="yes")
+    open_buckets = _stack(private_dashboards="true", data_buckets="*")
+    gateway = next(
+        e for e in open_buckets.find_resources("AWS::EC2::VPCEndpoint").values()
+        if e["Properties"]["VpcEndpointType"] == "Gateway"
+    )  # fmt: skip
+    assert "PolicyDocument" not in gateway["Properties"]  # nothing to restrict it to
+
+
+def test_tasks_in_private_subnets_get_no_public_address(fargate):
+    import dataclasses
+
+    fargate.settings = dataclasses.replace(fargate.settings, assign_public_ip=False)
+    fargate.start(JOB, "i-1", {})
+    network = fargate.ecs.ran[0]["networkConfiguration"]["awsvpcConfiguration"]
+    assert network["assignPublicIp"] == "DISABLED"

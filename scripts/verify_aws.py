@@ -95,11 +95,23 @@ def main() -> None:
         len(sources) == 1, "they accept connections from exactly one security group", str(sources)
     )
 
+    # The stack only runs images named by digest: find the digest of the pushed example.
+    repository_name = out["EcrRepositoryUri"].split("/", 1)[1]
+    try:
+        pushed = boto3.client("ecr").describe_images(
+            repositoryName=repository_name, imageIds=[{"imageTag": "sales"}]
+        )["imageDetails"][0]
+    except Exception as e:  # noqa: BLE001
+        sys.exit(
+            f"the example image is not in the stack's repository ({e}). Run `task push-example`."
+        )
+    example = f"{out['EcrRepositoryUri']}@{pushed['imageDigest']}"
+
     print("the allowlists")
     probe = {"name": NAME, "port": 80, "access": {"groups": ["dashyard-verify-nobody"]}}
     outside = {
         **probe,
-        "image": f"{out['EcrRepositoryUri']}:sales",
+        "image": example,
         "data": ["s3://dashyard-verify-not-an-allowed-bucket/"],
     }
     status, body = http("POST", api, token, json.dumps(outside).encode())
@@ -108,12 +120,19 @@ def main() -> None:
         "a bucket outside data_buckets is refused",
         f"got {status} (201 means data_buckets is *): {body[:300]}",
     )
-    foreign = {**probe, "image": "dashyard-verify.example/not-allowed:1"}
+    foreign = {**probe, "image": f"dashyard-verify.example/not-allowed@sha256:{'0' * 64}"}
     status, body = http("POST", api, token, json.dumps(foreign).encode())
     check(
         status == 422,
         "an image outside image_registries is refused",
         f"got {status} (201 means image_registries is *): {body[:300]}",
+    )
+    by_tag = {**probe, "image": f"{out['EcrRepositoryUri']}:sales"}
+    status, body = http("POST", api, token, json.dumps(by_tag).encode())
+    check(
+        status == 422,
+        "an image named by tag instead of digest is refused",
+        f"got {status} (201 means require_digests is false): {body[:300]}",
     )
     http("DELETE", f"{api}/{NAME}", token)
     boundary = iam.get_policy(PolicyArn=out["DashboardBoundaryArn"])["Policy"]
@@ -132,7 +151,7 @@ def main() -> None:
     print("registering and starting the example dashboard")
     definition = {
         "name": NAME,
-        "image": f"{out['EcrRepositoryUri']}:sales",
+        "image": example,
         "port": 8501,
         "data": [args.data],
         "access": {"groups": ["dashyard-verify-nobody"]},
@@ -244,6 +263,24 @@ def main() -> None:
                 [g["GroupId"] for g in groups] == [out["DashboardSecurityGroupId"]],
                 "the task is in the dashboards' security group only",
             )
+
+            if out.get("DashboardsPrivate") == "true":
+                interface = ec2.describe_network_interfaces(NetworkInterfaceIds=[eni])[
+                    "NetworkInterfaces"
+                ][0]
+                check("Association" not in interface, "the task has no public address")
+                tables = ec2.describe_route_tables(
+                    Filters=[{"Name": "association.subnet-id", "Values": [interface["SubnetId"]]}]
+                )["RouteTables"]
+                ways_out = [
+                    r for t in tables for r in t["Routes"]
+                    if r.get("GatewayId", "").startswith("igw-") or r.get("NatGatewayId")
+                ]  # fmt: skip
+                check(
+                    tables and not ways_out,
+                    "its subnet has no route to the internet",
+                    str(ways_out),
+                )
 
         print("from the outside")
         url = f"https://{NAME}.{domain}/"

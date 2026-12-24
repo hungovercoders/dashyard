@@ -8,6 +8,7 @@ import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
@@ -18,6 +19,7 @@ NAME = r"^[a-z]([a-z0-9-]{0,38}[a-z0-9])?$"
 NAME_RE = re.compile(NAME)
 # Hosts dashyard keeps for itself, now or later. A dashboard may not take them.
 RESERVED_NAMES = frozenset({"login", "auth", "admin", "www", "api"})
+DIGEST_RE = re.compile(r"@sha256:[0-9a-f]{64}$")
 BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
 # Characters S3 documents as safe in keys. Notably no "*", "?" or "$": a data location ends
 # up in an IAM policy, where those would mean something.
@@ -64,6 +66,53 @@ class Access(_Strict):
         return v
 
 
+DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]  # as datetime.weekday() counts them
+Day = Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+CLOCK = r"^([01][0-9]|2[0-3]):[0-5][0-9]$"
+
+
+class WarmWindow(_Strict):
+    """A stretch of the week during which a dashboard is kept running, so that nobody
+    waits for it to start: between ``from`` and ``to`` on ``days``, in ``timezone``."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    days: list[Day] = Field(default_factory=lambda: list(DAYS), min_length=1)
+    start: str = Field(alias="from", pattern=CLOCK)
+    end: str = Field(alias="to", pattern=CLOCK)
+    timezone: str = "UTC"
+
+    @field_validator("start", "end", mode="before")
+    @classmethod
+    def _clock(cls, v):
+        # YAML reads an unquoted 08:30 as the number 510 (sexagesimal). Say what to do.
+        if isinstance(v, int):
+            raise ValueError('write times in quotes, like "08:30"')
+        return v
+
+    @field_validator("timezone")
+    @classmethod
+    def _timezone(cls, v: str) -> str:
+        try:
+            ZoneInfo(v)
+        except (ZoneInfoNotFoundError, ValueError) as e:
+            raise ValueError(f"'{v}' is not a time zone name like Europe/London or UTC") from e
+        return v
+
+    @model_validator(mode="after")
+    def _order(self) -> "WarmWindow":
+        if self.start >= self.end:
+            raise ValueError(
+                "'from' must be earlier than 'to' on the same day; for a window that runs "
+                "past midnight, write two"
+            )
+        return self
+
+    def covers(self, moment: datetime) -> bool:
+        local = moment.astimezone(ZoneInfo(self.timezone))
+        return DAYS[local.weekday()] in self.days and self.start <= f"{local:%H:%M}" < self.end
+
+
 def split_s3_uri(uri: str) -> tuple[str, str]:
     """``s3://bucket/some/prefix/`` -> ``("bucket", "some/prefix/")``."""
     bucket, _, prefix = uri.removeprefix("s3://").partition("/")
@@ -81,6 +130,16 @@ class DashboardSpec(_Strict):
     # Stopped after this long with no requests and no open WebSocket.
     idle_timeout_seconds: int = Field(default=300, ge=60, le=86400)
     always_on: bool = False
+    # Times of the week to keep it running whether or not anyone is looking. Outside them
+    # it scales to zero as usual.
+    keep_warm: list[WarmWindow] = Field(default_factory=list, max_length=20)
+    # How dashyard decides the container is ready. Left out: any answer to a request for
+    # "/" counts, even a slow one. Given: only a 2xx or 3xx answer from this path does.
+    health_path: str | None = Field(
+        default=None, pattern=r"^/[A-Za-z0-9._~!$&'()*+,;=:@/%?-]*$", max_length=200
+    )
+    # How long the container may take to become ready. Left out: the deployment's default.
+    start_timeout_seconds: int | None = Field(default=None, ge=10, le=3600)
     env: dict[str, str] = Field(default_factory=dict)
 
     @field_validator("name")
@@ -138,6 +197,10 @@ class DashboardSpec(_Strict):
                 )
         return v
 
+    def kept_up(self, moment: datetime) -> bool:
+        """True if dashyard should have this running at ``moment`` without any visitor."""
+        return self.always_on or any(window.covers(moment) for window in self.keep_warm)
+
     @model_validator(mode="after")
     def _size(self) -> "DashboardSpec":
         if self.cpu not in FARGATE_SIZES:
@@ -158,6 +221,8 @@ class Instance(BaseModel):
     status: Literal["starting", "running", "stopped"]
     instance_id: str
     port: int  # the port the container listens on, from dashboard.yaml when it started
+    health_path: str | None = None  # as in dashboard.yaml when it started
+    start_timeout_seconds: int | None = None
     started_at: datetime
     stopped_at: datetime | None = None
     handle: str | None = None  # runner's reference: container name or task ARN
@@ -188,6 +253,9 @@ class Policy:
     state_bucket: str | None = None  # dashyard's own bucket: never a dashboard's data
     data_buckets: tuple[str, ...] | None = None
     image_registries: tuple[str, ...] | None = None
+    # Every image must be named by digest (...@sha256:<64 hex>), so what runs cannot change
+    # without the definition changing.
+    require_digest: bool = False
 
     @staticmethod
     def allowlist(setting: str) -> tuple[str, ...] | None:
@@ -231,6 +299,12 @@ def policy_problems(spec: "DashboardSpec", policy: Policy) -> list[str]:
         problems.append(
             f"image: '{spec.image}' is not from a registry this dashyard runs images from. "
             f"Allowed: {', '.join(policy.image_registries)}"
+        )
+    if policy.require_digest and not DIGEST_RE.search(spec.image):
+        problems.append(
+            f"image: '{spec.image}' is named by tag, and a tag can be moved to different code "
+            "later. This dashyard only runs images named by digest: "
+            "<repository>@sha256:<64 hex digits> (docker push prints it)"
         )
     return problems
 
@@ -311,6 +385,10 @@ DASHBOARDS_PREFIX = "dashboards/"
 
 def dashboard_key(name: str) -> str:
     return f"{DASHBOARDS_PREFIX}{name}/dashboard.yaml"
+
+
+def log_key(name: str) -> str:
+    return f"{DASHBOARDS_PREFIX}{name}/last.log"
 
 
 def instance_key(name: str) -> str:

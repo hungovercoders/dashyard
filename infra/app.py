@@ -1,7 +1,8 @@
 """CDK entry point. Context is passed as -c name=value; see docs/deploy-aws.md.
 
 Required: domain, certificate_arn, oidc_issuer, oidc_client_id, data_buckets.
-Optional: image_registries, oidc_groups_claim, admin_groups.
+Optional: image_registries, require_digests, oidc_groups_claim, admin_groups,
+github_repositories, github_oidc_provider_arn, private_dashboards.
 """
 
 import sys
@@ -21,8 +22,12 @@ try:
         oidc_client_id=context("oidc_client_id"),
         data_buckets=context("data_buckets"),
         image_registries=context("image_registries"),
+        require_digests=context("require_digests"),
         oidc_groups_claim=context("oidc_groups_claim"),
         admin_groups=context("admin_groups"),
+        github_repositories=context("github_repositories"),
+        github_oidc_provider_arn=context("github_oidc_provider_arn"),
+        private_dashboards=context("private_dashboards"),
     )
 except StackConfigError as e:
     sys.exit(f"\ndashyard cannot be deployed yet:\n{e}\n")

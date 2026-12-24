@@ -13,6 +13,14 @@ from botocore.exceptions import ClientError
 from . import contract
 from .config import Settings
 
+# What S3 answers when a conditional write loses: the condition failed, or (for a create)
+# another write to the same key was in flight.
+CONFLICT_CODES = ("PreconditionFailed", "ConditionalRequestConflict", "412", "409")
+
+
+class Conflict(Exception):
+    """The object was changed by someone else since it was read."""
+
 
 class Storage:
     def __init__(self, settings: Settings):
@@ -37,18 +45,56 @@ class Storage:
         except ClientError:
             self.s3.create_bucket(Bucket=self.bucket)
 
-    def _put(self, key: str, body: str, content_type: str) -> None:
-        self.s3.put_object(
-            Bucket=self.bucket, Key=key, Body=body.encode(), ContentType=content_type
-        )
-
-    def _get(self, key: str) -> str | None:
+    def _put(
+        self, key: str, body: str, content_type: str, *, version: str | None = None,
+        create_only: bool = False,
+    ) -> None:  # fmt: skip
+        """Write an object. With ``version`` (from ``_read``) only if it is still that
+        version; with ``create_only`` only if it does not exist. Otherwise raises Conflict:
+        S3 itself checks, so this holds between processes, not just threads."""
+        condition = {}
+        if version is not None:
+            condition["IfMatch"] = version
+        elif create_only:
+            condition["IfNoneMatch"] = "*"
         try:
-            return self.s3.get_object(Bucket=self.bucket, Key=key)["Body"].read().decode()
+            self.s3.put_object(
+                Bucket=self.bucket, Key=key, Body=body.encode(), ContentType=content_type,
+                **condition,
+            )  # fmt: skip
+        except ClientError as e:
+            if condition and e.response["Error"]["Code"] in CONFLICT_CODES:
+                raise Conflict(key) from e
+            raise
+
+    def _read(self, key: str) -> tuple[str | None, str | None]:
+        """An object's text and its version (ETag), or (None, None) if there is none."""
+        try:
+            found = self.s3.get_object(Bucket=self.bucket, Key=key)
         except ClientError as e:
             if e.response["Error"]["Code"] in ("NoSuchKey", "404"):
-                return None
+                return None, None
             raise
+        return found["Body"].read().decode(), found["ETag"]
+
+    def _get(self, key: str) -> str | None:
+        return self._read(key)[0]
+
+    def _update(self, key: str, content_type: str, change, default: str) -> str:
+        """Read, change and write back an object without losing anyone else's change:
+        if it was written in between, start again from what is there now. ``change`` gets
+        the current text and returns the new one, or None to leave it as it is."""
+        for _ in range(8):
+            text, version = self._read(key)
+            new = change(text if text is not None else default)
+            if new is None:
+                return text if text is not None else default
+            try:
+                self._put(key, new, content_type, version=version, create_only=version is None)
+                return new
+            except Conflict:
+                continue
+        raise Conflict(key)
 
     def secret(self) -> str:
         """The secret that signs dashyard's cookies: made once, then kept in the bucket, so
@@ -57,13 +103,23 @@ class Storage:
         value = self._get(key)
         if value is None:
             value = secrets.token_urlsafe(48)
-            self._put(key, value, "text/plain")
+            try:  # two dashyards starting at once must end up with the same secret
+                self._put(key, value, "text/plain", create_only=True)
+            except Conflict:
+                value = self._get(key)
         return value
 
     # dashboards (the YAML exactly as registered)
 
-    def put_dashboard(self, name: str, yaml_text: str) -> None:
-        self._put(contract.dashboard_key(name), yaml_text, "application/yaml")
+    def put_dashboard(self, name: str, yaml_text: str, version: str | None = None) -> None:
+        """Save a definition. With ``version``: only if nobody has saved it since that
+        version was read (raises Conflict otherwise)."""
+        self._put(contract.dashboard_key(name), yaml_text, "application/yaml", version=version)
+
+    def read_dashboard(self, name: str) -> tuple[str | None, str | None]:
+        """A definition's text and its version, for an edit that must not overwrite
+        someone else's."""
+        return self._read(contract.dashboard_key(name))
 
     def get_dashboard_text(self, name: str) -> str | None:
         return self._get(contract.dashboard_key(name))
@@ -72,36 +128,82 @@ class Storage:
         text = self.get_dashboard_text(name)
         return contract.parse_dashboard(text) if text is not None else None
 
-    def list_dashboards(self) -> list[contract.DashboardSpec]:
+    def list_names(self) -> list[str]:
+        """The names of the registered dashboards, without reading any of them."""
         prefix = contract.DASHBOARDS_PREFIX
         names = []
         for page in self.s3.get_paginator("list_objects_v2").paginate(
             Bucket=self.bucket, Prefix=prefix, Delimiter="/"
         ):
             names += [p["Prefix"][len(prefix) : -1] for p in page.get("CommonPrefixes", [])]
-        specs = (self.get_dashboard(n) for n in sorted(names))
+        return sorted(names)
+
+    def list_dashboards(self) -> list[contract.DashboardSpec]:
+        specs = (self.get_dashboard(n) for n in self.list_names())
         return [s for s in specs if s is not None]
 
     def delete_definition(self, name: str) -> None:
         self.s3.delete_object(Bucket=self.bucket, Key=contract.dashboard_key(name))
 
     def delete_instance(self, name: str) -> None:
-        self.s3.delete_object(Bucket=self.bucket, Key=contract.instance_key(name))
+        for key in (contract.instance_key(name), contract.log_key(name)):
+            self.s3.delete_object(Bucket=self.bucket, Key=key)
+
+    # the last output of a dashboard's previous container, kept when it stops
+
+    def put_log(self, name: str, text: str) -> None:
+        self._put(contract.log_key(name), text, "text/plain")
+
+    def get_log(self, name: str) -> str:
+        return self._get(contract.log_key(name)) or ""
 
     # which GitHub repository may deploy which dashboard (YAML, as saved)
 
     def get_deployers_text(self) -> str:
         return self._get("system/deployers.yaml") or ""
 
-    def put_deployers(self, yaml_text: str) -> None:
-        self._put("system/deployers.yaml", yaml_text, "application/yaml")
+    def read_deployers(self) -> tuple[str, str | None]:
+        text, version = self._read("system/deployers.yaml")
+        return text or "", version
+
+    def put_deployers(self, yaml_text: str, version: str | None = None) -> None:
+        self._put("system/deployers.yaml", yaml_text, "application/yaml", version=version)
 
     def get_deployer_pins(self) -> dict[str, str]:
         """ "<dashboard>/<owner/repo>" -> the GitHub repository id that first deployed it."""
         return json.loads(self._get("system/deployer-pins.json") or "{}")
 
-    def put_deployer_pins(self, pins: dict[str, str]) -> None:
-        self._put("system/deployer-pins.json", json.dumps(pins), "application/json")
+    def update_deployer_pins(self, change) -> dict[str, str]:
+        """Change the pins safely against other writers. ``change`` gets the current pins
+        and returns the new ones, or None to leave them. Returns the pins as they now are."""
+
+        def as_text(text: str) -> str | None:
+            new = change(json.loads(text))
+            return None if new is None else json.dumps(new)
+
+        return json.loads(
+            self._update("system/deployer-pins.json", "application/json", as_text, "{}")
+        )
+
+    # the audit log: one small object per event, never changed afterwards
+
+    def put_audit(self, record: dict) -> None:
+        scope = record.get("dashboard") or "_system"
+        stamp = record["at"].replace("-", "").replace(":", "")
+        key = f"audit/{scope}/{stamp}-{secrets.token_hex(3)}.json"
+        self._put(key, json.dumps(record), "application/json")
+
+    def list_audit(self, scope: str, limit: int = 25) -> list[dict]:
+        """The most recent events of a dashboard (or ``_system``), newest first."""
+        keys = [
+            obj["Key"]
+            for page in self.s3.get_paginator("list_objects_v2").paginate(
+                Bucket=self.bucket, Prefix=f"audit/{scope}/"
+            )
+            for obj in page.get("Contents", [])
+        ]
+        recent = sorted(keys)[-limit:]
+        return [json.loads(text) for key in reversed(recent) if (text := self._get(key))]
 
     # instances
 
