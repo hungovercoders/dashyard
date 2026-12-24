@@ -109,6 +109,15 @@ tasks:
       - echo "Use this in dashboard.yaml (the stack only runs images named by digest):"
       - docker inspect --format '{{"{{"}}index .RepoDigests 0{{"}}"}}' {{.REPO}}:sales
 
+  cognito-user:
+    desc: "With -c cognito=true: add a person. task cognito-user -- ann@example.com --groups analysts"
+    cmds: ["uv run python scripts/cognito.py user {{.CLI_ARGS}}"]
+
+  cognito-token:
+    desc: "With -c cognito=true: print a person's ID token. task cognito-token -- ann@example.com"
+    cmds: ["uv run python scripts/cognito.py token {{.CLI_ARGS}}"]
+    silent: true
+
   verify-aws:
     desc: "Check a real deployment end to end: task verify-aws -- --data s3://your-bucket/some/folder/ (needs DASHYARD_TOKEN)"
     cmds: ["uv run python scripts/verify_aws.py {{.CLI_ARGS}}"]

@@ -3,6 +3,7 @@
 Required: domain, certificate_arn, oidc_issuer, oidc_client_id, data_buckets.
 Optional: image_registries, require_digests, oidc_groups_claim, admin_groups,
 github_repositories, github_oidc_provider_arn, private_dashboards.
+In place of oidc_issuer and oidc_client_id: cognito=true (and cognito_domain_prefix).
 """
 
 import sys
@@ -28,6 +29,8 @@ try:
         github_repositories=context("github_repositories"),
         github_oidc_provider_arn=context("github_oidc_provider_arn"),
         private_dashboards=context("private_dashboards"),
+        cognito=context("cognito"),
+        cognito_domain_prefix=context("cognito_domain_prefix"),
     )
 except StackConfigError as e:
     sys.exit(f"\ndashyard cannot be deployed yet:\n{e}\n")

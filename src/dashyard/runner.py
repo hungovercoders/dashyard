@@ -394,9 +394,11 @@ class FargateRunner:
         codes = {c["name"]: c.get("exitCode") for c in task["containers"]}
         if codes.get("timeout") == TIMEOUT_EXIT_CODE:
             return RunState(False, TIMEOUT_EXIT_CODE, "timed out")
+        # ECS often gives the same sentence for the task and for its container: say it once.
         reasons = [task.get("stoppedReason", "")]
         reasons += [c.get("reason", "") for c in task["containers"] if c["name"] == "dashboard"]
-        return RunState(False, codes.get("dashboard"), "\n".join(r for r in reasons if r))
+        said = list(dict.fromkeys(r for r in reasons if r))
+        return RunState(False, codes.get("dashboard"), "\n".join(said))
 
     def logs(self, handle: str, lines: int = 200) -> str:
         # The template task definition logs the dashboard container to the stack's log

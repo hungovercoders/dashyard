@@ -123,7 +123,10 @@ of every dashboard at once.
 
 ## Status
 
-Built and exercised locally, end to end, in a real browser. The AWS side is written and
-tested against the CloudFormation template and stand-ins for ECS and IAM, but **has not
-yet been deployed to a real account**; `task verify-aws` exists to check one. The GitHub
-Action has not yet run on GitHub. See [deploying to AWS](docs/deploy-aws.md#status).
+Built and exercised locally, end to end, in a real browser. The AWS stack **has not yet
+been deployed to a real account**. It is deployed, whole, into the AWS Emulator on every
+test run, and dashyard is run in AWS mode against it: that proves the template, the IAM
+roles and policies, the ECS calls and Cognito sign-in tokens, and stops where a
+dashboard's container would start. `task verify-aws` exists to check a real deployment.
+The GitHub Action has not yet run on GitHub. See
+[deploying to AWS](docs/deploy-aws.md#status).

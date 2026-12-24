@@ -521,7 +521,9 @@ def test_the_github_push_role_trusts_exactly_the_named_repositories():
     role = next(v for k, v in roles.items() if "GitHubPushRole" in k)
     trust = role["Properties"]["AssumeRolePolicyDocument"]["Statement"]
     assert len(trust) == 1 and trust[0]["Action"] == "sts:AssumeRoleWithWebIdentity"
-    assert "GitHubOidc" in json.dumps(trust[0]["Principal"]["Federated"])
+    federated = json.dumps(trust[0]["Principal"]["Federated"])
+    assert ":oidc-provider/token.actions.githubusercontent.com" in federated
+    assert "GitHubOidc" in role["DependsOn"]  # created after the provider it trusts
     assert trust[0]["Condition"] == {
         "StringEquals": {"token.actions.githubusercontent.com:aud": "sts.amazonaws.com"},
         "StringLike": {
@@ -572,6 +574,117 @@ def test_an_existing_github_provider_is_used_rather_than_created():
 def test_the_github_role_cannot_be_opened_to_a_whole_owner(repositories):
     with pytest.raises(StackConfigError, match="not owner/name"):
         _stack(github_repositories=repositories)
+
+
+# --- optional: a Cognito user pool of dashyard's own -------------------------------------
+
+
+@pytest.fixture(scope="module")
+def with_cognito() -> Template:
+    config = {k: v for k, v in CONFIG.items() if not k.startswith("oidc")}
+    return Template.from_stack(
+        DashyardStack(
+            cdk.App(), "dashyard", oidc_issuer=None, oidc_client_id=None, cognito="true", **config
+        )
+    )
+
+
+def test_without_asking_there_is_no_user_pool(template):
+    template.resource_count_is("AWS::Cognito::UserPool", 0)
+    assert "UserPoolId" not in template.find_outputs("*")
+
+
+def test_cognito_takes_the_place_of_a_provider_of_your_own(with_cognito):
+    with_cognito.resource_count_is("AWS::Cognito::UserPool", 1)
+    with_cognito.has_resource_properties(
+        "AWS::Cognito::UserPool",
+        {
+            "AdminCreateUserConfig": {"AllowAdminCreateUserOnly": True},  # no self sign-up
+            "UsernameAttributes": ["email"],
+            "Policies": {"PasswordPolicy": {"MinimumLength": 12}},
+        },
+    )
+    pool = next(iter(with_cognito.find_resources("AWS::Cognito::UserPool").values()))
+    assert pool["DeletionPolicy"] == "Retain"  # it holds people's accounts
+    with_cognito.has_resource_properties(
+        "AWS::Cognito::UserPoolClient",
+        {
+            "GenerateSecret": False,  # a public client: nothing secret lands in the template
+            "AllowedOAuthFlows": ["code"],
+            "AllowedOAuthScopes": ["openid", "email", "profile"],
+            "CallbackURLs": ["https://login.dash.example.com/auth/callback"],
+            "LogoutURLs": ["https://login.dash.example.com/signed-out"],
+            "ExplicitAuthFlows": ["ALLOW_ADMIN_USER_PASSWORD_AUTH", "ALLOW_REFRESH_TOKEN_AUTH"],
+            "SupportedIdentityProviders": ["COGNITO"],
+        },
+    )
+    with_cognito.has_resource_properties("AWS::Cognito::UserPoolGroup", {"GroupName": "admins"})
+    environment = _environment(with_cognito)
+    assert "Users" in json.dumps(environment["DASHYARD_OIDC_ISSUER"])  # the pool's own issuer
+    assert "Users" in json.dumps(environment["DASHYARD_OIDC_CLIENT_ID"])
+    assert environment["DASHYARD_OIDC_GROUPS_CLAIM"] == "cognito:groups"
+    assert not any("SECRET" in name for name in environment)
+    for output in ("UserPoolId", "UserPoolClientId", "SignInPage"):
+        assert output in with_cognito.find_outputs("*")
+
+
+def test_each_admin_group_gets_a_cognito_group(with_cognito):
+    config = {k: v for k, v in CONFIG.items() if not k.startswith("oidc")}
+    two = Template.from_stack(
+        DashyardStack(
+            cdk.App(), "dashyard", oidc_issuer=None, oidc_client_id=None, cognito="true",
+            admin_groups="platform-team, data-leads", cognito_domain_prefix="acme-dashyard", **config,
+        )
+    )  # fmt: skip
+    names = sorted(
+        g["Properties"]["GroupName"]
+        for g in two.find_resources("AWS::Cognito::UserPoolGroup").values()
+    )
+    assert names == ["data-leads", "platform-team"]
+    assert _environment(two)["DASHYARD_ADMIN_GROUPS"] == "platform-team,data-leads"
+    two.has_resource_properties("AWS::Cognito::UserPoolDomain", {"Domain": "acme-dashyard"})
+
+
+def test_cognito_and_your_own_provider_are_one_or_the_other():
+    with pytest.raises(StackConfigError, match="cannot be combined"):
+        DashyardStack(cdk.App(), "dashyard", cognito="true", **CONFIG)
+    neither = {k: v for k, v in CONFIG.items() if not k.startswith("oidc")}
+    with pytest.raises(StackConfigError) as e:
+        DashyardStack(cdk.App(), "dashyard", oidc_issuer=None, oidc_client_id=None, **neither)
+    assert "-c oidc_issuer=" in str(e.value) and "-c cognito=true" in str(e.value)
+    with pytest.raises(StackConfigError, match="needs cognito=true"):
+        DashyardStack(cdk.App(), "dashyard", cognito_domain_prefix="x", **CONFIG)
+    with pytest.raises(StackConfigError, match="lowercase"):
+        DashyardStack(
+            cdk.App(), "dashyard", oidc_issuer=None, oidc_client_id=None, cognito="true",
+            cognito_domain_prefix="Not Valid", **neither,
+        )  # fmt: skip
+    with pytest.raises(StackConfigError, match="true or false"):
+        DashyardStack(cdk.App(), "dashyard", cognito="yes", **CONFIG)
+
+
+def test_no_description_in_the_stack_has_a_character_ec2_rejects(template, private, with_cognito):
+    """EC2 allows a fixed set of characters in descriptions (no apostrophe, for one), and
+    refuses the whole deploy otherwise. Found by deploying to the emulator."""
+    allowed = set(
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ._-:/()#,@[]+=&;{}!$*"
+    )
+    for t in (template, private, with_cognito):
+        for kind in (
+            "AWS::EC2::SecurityGroup",
+            "AWS::EC2::SecurityGroupIngress",
+            "AWS::EC2::SecurityGroupEgress",
+        ):
+            for key, resource in t.find_resources(kind).items():
+                properties = resource["Properties"]
+                texts = [properties.get("GroupDescription"), properties.get("Description")]
+                for rule in properties.get("SecurityGroupIngress", []) + properties.get(
+                    "SecurityGroupEgress", []
+                ):
+                    texts.append(rule.get("Description"))
+                for text in texts:
+                    if isinstance(text, str):  # the ones written here, not CDK's generated ones
+                        assert set(text) <= allowed, (key, text)
 
 
 # --- optional: dashboards with no route to the internet ---------------------------------
