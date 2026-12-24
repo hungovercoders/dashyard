@@ -123,6 +123,35 @@ def test_signing_out(browser, sales):
     assert "dashyard-sso" not in ann.on("login").cookies
 
 
+def test_signing_out_also_signs_out_at_a_provider_that_offers_it(settings, runner, monkeypatch):
+    """Otherwise "sign in again" lets the person straight back in without a password."""
+    from dashyard import auth as auth_module
+
+    published = {
+        "issuer": settings.oidc_issuer,
+        "jwks_uri": "x",
+        "jwks_client": None,
+        "trust": None,
+    }
+    monkeypatch.setattr(
+        auth_module, "discover",
+        lambda *_: {**published, "end_session_endpoint": "https://id.example.com/logout"},
+    )  # fmt: skip
+    for cognito, parameter in ((False, "post_logout_redirect_uri"), (True, "logout_uri")):
+        app = create_app(dataclasses.replace(settings, oidc_cognito=cognito), runner)
+        login = TestClient(app, base_url="http://login.dash.test", follow_redirects=False)
+        login.cookies.set("dashyard-sso", "anything")
+        out = login.get("/logout", headers=HTML)
+        assert out.status_code == 303 and 'dashyard-sso=""' in out.headers["set-cookie"]
+        where = urlparse(out.headers["location"])
+        assert f"{where.scheme}://{where.netloc}{where.path}" == "https://id.example.com/logout"
+        assert parse_qs(where.query) == {
+            "client_id": [settings.oidc_client_id],
+            parameter: ["http://login.dash.test/signed-out"],
+        }
+        assert "Signed out" in login.get("/signed-out", headers=HTML).text
+
+
 def test_the_dev_stub_is_gone_once_a_provider_is_configured(on):
     assert on("admin").post("/dev/token").status_code == 404
 

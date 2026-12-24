@@ -43,6 +43,7 @@ select = ["E", "F", "I", "B", "UP"]
 [tool.ruff.lint.per-file-ignores]
 # A checklist reads better one check per line.
 "scripts/verify_aws.py" = ["E501"]
+"scripts/cognito.py" = ["E501"]
 "tests/*" = ["E501"]
 
 [tool.pytest.ini_options]

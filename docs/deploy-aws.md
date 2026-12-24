@@ -4,12 +4,45 @@ One CDK stack, in your own account: `infra/stack.py`.
 
 ## Status
 
-**This stack has not yet been deployed to a real AWS account.** It was built in an
-environment with no AWS credentials. What has been checked: `cdk synth` succeeds, the
-template is asserted on in `tests/test_aws.py` (ingress, IAM, the boundary), and the
-Fargate runner is tested against stand-ins for ECS and IAM. What has not: everything
-only a real account can show. Expect to find things; `task verify-aws` (below) is there
-to find them quickly. Please report what breaks.
+**This stack has not yet been deployed to a real AWS account.** It has been deployed,
+whole, into the AWS Emulator, and `task test` does so on every run
+(`tests/test_emulator_stack.py`). That is not the same thing, so here is exactly what it
+covers.
+
+Proven against the emulator:
+
+- **The template deploys**: every resource, in the default layout, with
+  `private_dashboards=true`, and with `cognito=true` plus a GitHub push role.
+  CloudFormation resolves every reference, and the settings dashyard's task receives are
+  read back and checked.
+- **dashyard runs in AWS mode against what was deployed**, with its real Fargate runner:
+  registering a dashboard creates its IAM role under `/dashyard/` with the permissions
+  boundary; starting it registers a task definition and runs a task with that role, in the
+  dashboards' subnets, with no AWS keys in its environment; removing it removes the role.
+- **IAM's own answer** about a dashboard's role: it may read and list its declared
+  folder, and may not read elsewhere in that bucket, write, read another allowed bucket
+  it did not declare, read dashyard's bucket, or do anything outside S3.
+- **Cognito**, when the stack makes the pool: see [sign-in](sign-in.md#a-cognito-user-pool-of-dashyards-own).
+
+Deploying there found two things that would have failed a first real deploy: a
+security-group rule description with an apostrophe in it (EC2 refuses the character),
+and that a certificate which has only been requested, not issued, is refused by the load
+balancer's listener.
+
+Not proven, because the emulator cannot do it:
+
+- **A dashboard's container actually running in AWS.** The emulator's registry accepts
+  no image pushes, so a task stops at the image pull. Everything after that is unproven
+  on AWS: the container starting, dashyard reaching it on its private address, the
+  credentials ECS hands it actually reading S3, its logs arriving in CloudWatch.
+- **Whether IAM enforces what it says.** The emulator answers policy questions; it does
+  not police API calls made with a role's credentials.
+- **Anything about real networking**: DNS, the load balancer serving HTTPS on your
+  domain, WebSockets through it, whether tasks in private subnets can pull images through
+  the VPC endpoints.
+- **Timings and limits**: cold start, IAM's delay before a new role is usable, quotas.
+
+`task verify-aws` (below) checks a real deployment. Please report what breaks.
 
 ## What you need first
 
@@ -18,7 +51,8 @@ to find them quickly. Please report what breaks.
 2. **A wildcard certificate** for `*.dash.example.com` in ACM, in the region you deploy
    to. Its ARN is a required setting.
 3. **An OpenID Connect provider** with a client registered for dashyard, whose redirect
-   URI is `https://login.dash.example.com/auth/callback`. See [sign-in](sign-in.md).
+   URI is `https://login.dash.example.com/auth/callback`. See [sign-in](sign-in.md). If
+   you have none, `-c cognito=true` makes a Cognito user pool for dashyard instead.
 4. **The names of the S3 buckets** dashboards may read. Nothing outside this list can be
    given to a dashboard, by anyone.
 5. Docker, Node (for the CDK CLI) and AWS credentials. `mise install` gets the tools.
@@ -45,6 +79,9 @@ Optional:
 - `-c require_digests=false`: accept images named by tag. By default the stack only runs
   images named by digest (`...@sha256:...`), so what runs cannot change unless the
   definition does.
+- `-c cognito=true`, in place of `oidc_issuer` and `oidc_client_id`: the stack makes a
+  Cognito user pool for dashyard. See
+  [sign-in](sign-in.md#a-cognito-user-pool-of-dashyards-own).
 - `-c private_dashboards=true`: run dashboard tasks in subnets with no route to the
   internet. See [private dashboards](#private-dashboards).
 - `-c github_repositories=my-org/sales-dashboard,my-org/ops`: create a role those
@@ -73,6 +110,7 @@ alias) to the `LoadBalancerDnsName` output. The stack does not manage DNS.
 | Task template | Copied for each dashboard, with its image, port, size and role. Includes a sidecar that stops a task after 12 hours as a backstop (not for `always_on`). |
 | Security groups | Dashboard tasks accept connections from dashyard's tasks only. No address range is allowed in. |
 | Permissions boundary | The most any dashboard's role can be allowed: read-only S3, in the buckets you named, never dashyard's bucket. |
+| Cognito user pool | Only with `cognito=true`: the pool, a public app client, a hosted sign-in domain, and a group for each admin group. Retained if the stack is destroyed. |
 | Log group | Dashboard containers' output, kept one month. dashyard may read it (and no other log group) to show a dashboard's output on its admin page. |
 
 ## How a dashboard gets its S3 access

@@ -35,6 +35,9 @@ Then configure dashyard:
 | `DASHYARD_OIDC_ISSUER` | | The provider's issuer URL. Setting it turns the dev stub off. |
 | `DASHYARD_OIDC_CLIENT_ID` | | The client you registered. |
 | `DASHYARD_OIDC_CLIENT_SECRET` | | Only if your provider insists on one. In AWS it would sit in the task definition as plain text; prefer a public client. |
+| `DASHYARD_OIDC_CA_BUNDLE` | | A CA certificate file to trust for a provider with a private certificate (an in-house Keycloak, the AWS Emulator). |
+| `DASHYARD_OIDC_ENDPOINT_URL` | | Where to reach the provider when that is not the issuer's own address. Requests for the issuer's host go here, still naming that host. For the AWS Emulator standing in for Cognito, as `AWS_ENDPOINT_URL` is for the SDKs. |
+| `DASHYARD_OIDC_COGNITO` | | `true` if the provider is a Cognito user pool whose issuer address does not say so; it names one sign-out parameter differently. The stack's own pool needs nothing. |
 | `DASHYARD_OIDC_GROUPS_CLAIM` | `groups` | The ID token claim listing groups (a list, or one string). Cognito: `cognito:groups`. |
 | `DASHYARD_OIDC_SCOPES` | `openid email profile` | Add what your provider needs to release groups. |
 | `DASHYARD_ADMIN_GROUPS` | `admins` | Comma-separated. Members may use the admin UI and API. |
@@ -47,6 +50,60 @@ expiry and nonce.
 
 Being an administrator does not let you view dashboards, and the other way round. Each
 is its own list of groups.
+
+## A Cognito user pool of dashyard's own
+
+If you have no provider to point dashyard at, the AWS stack can make one:
+
+```sh
+task deploy -- -c domain=... -c certificate_arn=... -c data_buckets=... -c cognito=true
+```
+
+in place of `oidc_issuer` and `oidc_client_id`. It creates:
+
+- a **user pool** where people sign in with their email address. Nobody can sign
+  themselves up; an administrator adds them. Passwords are at least 12 characters;
+- a **public app client** (no secret) for the authorization code flow with PKCE, whose
+  only callback is `https://login.<domain>/auth/callback`;
+- a **hosted sign-in page** at `https://dashyard-<account id>.auth.<region>.amazoncognito.com`
+  (`-c cognito_domain_prefix=...` to choose the prefix; it must be unique in the region);
+- a **group** for each of `admin_groups` (default `admins`).
+
+dashyard itself does not know it is Cognito. It is given the pool as its OpenID Connect
+provider and told that groups are in the `cognito:groups` claim. A dashboard's
+`access.groups` are Cognito group names.
+
+Adding people, and getting a token for the API:
+
+```sh
+task cognito-user -- ann@example.com --groups analysts          # asks for a password
+task cognito-user -- root@example.com --groups admins
+export DASHYARD_TOKEN=$(task cognito-token -- root@example.com)  # for the API and `dashyard deploy`
+```
+
+`cognito-user` creates the person (and any group that does not exist yet) and sets a
+permanent password, taken from `COGNITO_PASSWORD` or asked for, never from the command
+line. `cognito-token` needs AWS credentials that may administer the pool: the client
+allows that one way of getting a token without the sign-in page, and no way for a person
+to send their password anywhere but Cognito's own page.
+
+What this costs you: user management is now yours (who exists, who is in which group,
+password resets, MFA if you want it, which you would switch on in the pool). If your
+organisation has a directory, point dashyard at that instead.
+
+Signing out of dashyard also sends the browser to the pool's sign-out address, so that
+"sign in again" asks for the password rather than letting the person straight back in.
+
+**How far this is proven.** `tests/test_emulator_stack.py` deploys the stack with
+`cognito=true` into the AWS Emulator and then: checks the pool and client are configured
+as above; creates people with the same script; and runs dashyard against the pool, where
+an administrator's ID token is accepted, an analyst's is refused for the admin API, an
+access token (not an ID token) and a tampered token are refused, and a browser without a
+session is sent to the pool's sign-in address with the right client and callback. The
+tokens are real ones, signed by the emulated pool and checked against its published keys.
+**Not proven:** a person typing their password into Cognito's hosted page and coming
+back, because the emulator does not serve that page. The round trip itself is covered by
+the tests against the built-in fake provider; with real Cognito it is still to be seen.
 
 ## What happens when someone opens a dashboard
 
@@ -85,7 +142,7 @@ browser                sales.<domain>           login.<domain>            provid
   session ends.)
 
 Signing out (`/_dashyard/logout` on any host) ends that host's session and the central
-one. Other dashboards you opened stay open until their sessions end.
+one, and, if the provider publishes a sign-out address, the provider's own session too. Other dashboards you opened stay open until their sessions end.
 
 ## What keeps dashboards apart
 

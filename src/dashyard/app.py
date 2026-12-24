@@ -453,6 +453,14 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
 
     @login.get("/logout")
     def logout(request: Request):
+        """Forget the central sign-in, here and (where it offers a way) at the provider."""
+        elsewhere = auth.sign_out_url(settings.url("login", "/signed-out"))
+        response = RedirectResponse(elsewhere or "/signed-out", status_code=303)
+        drop_cookie(response, "sso")
+        return response
+
+    @login.get("/signed-out")
+    def signed_out(request: Request):
         response = message(
             request, 200, "Signed out",
             "You are signed out here. Dashboards you already opened stay open in this browser "
@@ -669,7 +677,10 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
                 # Nothing wrong with it: the next visit starts it again.
                 gone = "its container was no longer there"
                 return stopped(inst, why=gone if state.gone else "its time limit was reached")
-            error = f"the container exited (code {state.exit_code})"
+            if state.exit_code is None:  # e.g. its image could not be pulled
+                error = "the container never ran"
+            else:
+                error = f"the container exited (code {state.exit_code})"
             return stopped(inst, f"{error}\n{state.detail}".strip())
         if inst.name not in usage:
             touch(inst.name)  # this process has not seen it before (it restarted)

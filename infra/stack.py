@@ -10,6 +10,7 @@ from pathlib import Path
 
 from aws_cdk import CfnOutput, Duration, RemovalPolicy, Stack
 from aws_cdk import aws_certificatemanager as acm
+from aws_cdk import aws_cognito as cognito_
 from aws_cdk import aws_ec2 as ec2
 from aws_cdk import aws_ecr as ecr
 from aws_cdk import aws_ecr_assets as ecr_assets
@@ -48,6 +49,8 @@ class DashyardStack(Stack):
         github_repositories: str | None = None,
         github_oidc_provider_arn: str | None = None,
         private_dashboards: str | None = None,
+        cognito: str | None = None,
+        cognito_domain_prefix: str | None = None,
         **kwargs,
     ) -> None:
         super().__init__(scope, id, **kwargs)
@@ -63,12 +66,30 @@ class DashyardStack(Stack):
                 "       an ACM certificate for *.<domain>, in this region. Every dashboard "
                 "gets its own host, so it must be a wildcard"
             )
-        if not oidc_issuer:
+        if cognito not in (None, "true", "false"):
+            raise StackConfigError("cognito: say true or false (the default is false)")
+        own_pool = cognito == "true"
+        if own_pool and (oidc_issuer or oidc_client_id or oidc_groups_claim):
+            raise StackConfigError(
+                "cognito=true and oidc_issuer / oidc_client_id / oidc_groups_claim cannot be "
+                "combined: either dashyard gets a Cognito user pool of its own, or it uses "
+                "your provider"
+            )
+        if cognito_domain_prefix and not own_pool:
+            raise StackConfigError("cognito_domain_prefix needs cognito=true")
+        if cognito_domain_prefix and not re.fullmatch(
+            r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?", cognito_domain_prefix
+        ):
+            raise StackConfigError(
+                "cognito_domain_prefix: lowercase letters, digits and hyphens, at most 63"
+            )
+        if not own_pool and not oidc_issuer:
             missing.append(
                 "  -c oidc_issuer=https://...\n"
-                "       your OpenID Connect provider. There is no sign-in without one"
+                "       your OpenID Connect provider. There is no sign-in without one.\n"
+                "       Or -c cognito=true, and the stack makes a Cognito user pool for dashyard"
             )
-        if not oidc_client_id:
+        if not own_pool and not oidc_client_id:
             missing.append(
                 "  -c oidc_client_id=...\n"
                 "       the client registered with that provider for dashyard"
@@ -273,6 +294,73 @@ class DashyardStack(Stack):
             ],
         )
 
+        # --- optional: a Cognito user pool of dashyard's own --------------------------------
+        # For a team with no sign-in provider to point dashyard at. dashyard itself does not
+        # know it is Cognito: it is an OpenID Connect provider like any other, whose ID
+        # tokens list a person's groups under "cognito:groups".
+        sign_in = {
+            "DASHYARD_OIDC_ISSUER": oidc_issuer,
+            "DASHYARD_OIDC_CLIENT_ID": oidc_client_id,
+            "DASHYARD_OIDC_GROUPS_CLAIM": oidc_groups_claim or "groups",
+        }
+        admins = [g.strip() for g in (admin_groups or "admins").split(",") if g.strip()]
+        if own_pool:
+            pool = cognito_.UserPool(
+                self,
+                "Users",
+                self_sign_up_enabled=False,  # people are added by an administrator
+                sign_in_aliases=cognito_.SignInAliases(email=True),
+                sign_in_case_sensitive=False,
+                password_policy=cognito_.PasswordPolicy(min_length=12),
+                account_recovery=cognito_.AccountRecovery.EMAIL_ONLY,
+                removal_policy=RemovalPolicy.RETAIN,  # it holds people's accounts
+            )
+            client = pool.add_client(
+                "Dashyard",
+                generate_secret=False,  # a public client: the code flow with PKCE needs none
+                # ADMIN_USER_PASSWORD_AUTH lets someone with AWS access to the pool get an
+                # ID token for the API (task cognito-token). People sign in through the
+                # hosted page; no flow here lets them send a password to anything else.
+                auth_flows=cognito_.AuthFlow(admin_user_password=True),
+                o_auth=cognito_.OAuthSettings(
+                    flows=cognito_.OAuthFlows(authorization_code_grant=True),
+                    scopes=[
+                        cognito_.OAuthScope.OPENID,
+                        cognito_.OAuthScope.EMAIL,
+                        cognito_.OAuthScope.PROFILE,
+                    ],
+                    callback_urls=[f"https://login.{domain}/auth/callback"],
+                    logout_urls=[f"https://login.{domain}/signed-out"],
+                ),
+                supported_identity_providers=[cognito_.UserPoolClientIdentityProvider.COGNITO],
+                prevent_user_existence_errors=True,
+                id_token_validity=Duration.hours(1),
+            )
+            # The hosted sign-in page lives on a Cognito domain, whose prefix must be unique
+            # in the region: hence the account id unless one is given.
+            sign_in_domain = pool.add_domain(
+                "SignInDomain",
+                cognito_domain=cognito_.CognitoDomainOptions(
+                    domain_prefix=cognito_domain_prefix or f"dashyard-{self.account}"
+                ),
+            )
+            for group in admins:  # so there is someone to put the first administrator in
+                cognito_.CfnUserPoolGroup(
+                    self,
+                    f"Group{''.join(c for c in group.title() if c.isalnum())}",
+                    user_pool_id=pool.user_pool_id,
+                    group_name=group,
+                    description="May use dashyard's admin UI and API",
+                )
+            sign_in = {
+                "DASHYARD_OIDC_ISSUER": pool.user_pool_provider_url,
+                "DASHYARD_OIDC_CLIENT_ID": client.user_pool_client_id,
+                "DASHYARD_OIDC_GROUPS_CLAIM": "cognito:groups",
+            }
+            CfnOutput(self, "UserPoolId", value=pool.user_pool_id)
+            CfnOutput(self, "UserPoolClientId", value=client.user_pool_client_id)
+            CfnOutput(self, "SignInPage", value=sign_in_domain.base_url())
+
         # --- dashyard itself -----------------------------------------------------------
         certificate = acm.Certificate.from_certificate_arn(self, "Certificate", certificate_arn)
         service = ecs_patterns.ApplicationLoadBalancedFargateService(
@@ -306,10 +394,8 @@ class DashyardStack(Stack):
                     "DASHYARD_ACCOUNT_ID": self.account,
                     "DASHYARD_DOMAIN": domain,
                     "DASHYARD_HTTPS": "true",
-                    "DASHYARD_OIDC_ISSUER": oidc_issuer,
-                    "DASHYARD_OIDC_CLIENT_ID": oidc_client_id,
-                    "DASHYARD_OIDC_GROUPS_CLAIM": oidc_groups_claim or "groups",
-                    "DASHYARD_ADMIN_GROUPS": admin_groups or "admins",
+                    **sign_in,
+                    "DASHYARD_ADMIN_GROUPS": ",".join(admins),
                     "DASHYARD_DATA_BUCKETS": "*" if any_bucket else ",".join(buckets),
                     # Images are named by digest unless that was switched off at deploy time.
                     "DASHYARD_REQUIRE_DIGESTS": "false" if require_digests == "false" else "true",
@@ -335,7 +421,7 @@ class DashyardStack(Stack):
         # A dashboard listens on whatever port its image uses, so: any TCP port, but only
         # from dashyard's own security group.
         dashboard_security_group.connections.allow_from(
-            service.service, ec2.Port.all_tcp(), "dashyard's proxy"
+            service.service, ec2.Port.all_tcp(), "the dashyard proxy"
         )
 
         # dashyard's own role: its state bucket, running dashboard tasks, and managing the
@@ -400,17 +486,22 @@ class DashyardStack(Stack):
 
         # --- optional: a role GitHub Actions can assume to push dashboard images ----------
         if pushers:
-            provider_arn = github_oidc_provider_arn
+            issuer = "token.actions.githubusercontent.com"
+            provider_arn, provider = github_oidc_provider_arn, None
             if not provider_arn:
                 # An account can hold one provider per issuer: pass github_oidc_provider_arn
                 # if it already has GitHub's, or this fails to create.
-                provider_arn = iam.CfnOIDCProvider(
+                provider = iam.CfnOIDCProvider(
                     self,
                     "GitHubOidc",
-                    url="https://token.actions.githubusercontent.com",
+                    url=f"https://{issuer}",
                     client_id_list=["sts.amazonaws.com"],
-                ).attr_arn
-            issuer = "token.actions.githubusercontent.com"
+                )
+                # A provider's ARN follows from its address, so it is written out rather
+                # than read back from the resource.
+                provider_arn = self.format_arn(
+                    service="iam", region="", resource="oidc-provider", resource_name=issuer
+                )
             push_role = iam.Role(
                 self,
                 "GitHubPushRole",
@@ -425,6 +516,8 @@ class DashyardStack(Stack):
                     assume_role_action="sts:AssumeRoleWithWebIdentity",
                 ),
             )
+            if provider is not None:
+                push_role.node.add_dependency(provider)  # the role's trust names it
             repo.grant_push(push_role)  # this repository, and no other
             CfnOutput(self, "GitHubPushRoleArn", value=push_role.role_arn)
 

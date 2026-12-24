@@ -20,9 +20,10 @@ import base64
 import hashlib
 import hmac
 import secrets
+import ssl
 import time
 from dataclasses import dataclass
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import httpx
 import jwt
@@ -57,11 +58,31 @@ def _viewer(claims: dict) -> Viewer:
     return Viewer(str(claims.get("sub", "")), str(claims.get("email", "")), tuple(claims["groups"]))
 
 
-def discover(issuer: str) -> dict:
-    """An OpenID Connect issuer's published configuration (OIDC discovery), with its keys."""
-    url = f"{issuer}/.well-known/openid-configuration"
+def reach(url: str, issuer: str, endpoint: str) -> tuple[str, dict[str, str]]:
+    """Where to send a request meant for ``url``, and the headers to send with it.
+
+    Normally just ``url``. With an ``endpoint`` (the provider is reached somewhere other
+    than its issuer's address), a URL on the issuer's host goes to the endpoint instead and
+    names the issuer's host in its Host header, the way an AWS SDK does with an endpoint
+    override."""
+    wanted = urlsplit(url)
+    if not endpoint or wanted.netloc != urlsplit(issuer).netloc:
+        return url, {}
+    query = f"?{wanted.query}" if wanted.query else ""
+    return f"{endpoint.rstrip('/')}{wanted.path}{query}", {"Host": wanted.netloc}
+
+
+def discover(issuer: str, ca_bundle: str = "", endpoint: str = "") -> dict:
+    """An OpenID Connect issuer's published configuration (OIDC discovery), with its keys.
+
+    ``ca_bundle`` is a CA file to trust for an issuer with a private certificate;
+    ``endpoint`` is where to reach it, if not at its own address (see ``reach``)."""
+    url, headers = reach(f"{issuer}/.well-known/openid-configuration", issuer, endpoint)
+    trust = ssl.create_default_context(cafile=ca_bundle) if ca_bundle else None
     try:
-        response = httpx.get(url, timeout=10)
+        response = httpx.get(
+            url, headers=headers, timeout=10, **({"verify": trust} if trust else {})
+        )
         response.raise_for_status()
         config = response.json()
     except (httpx.HTTPError, ValueError) as e:
@@ -70,7 +91,9 @@ def discover(issuer: str) -> dict:
         raise AuthError(f"the provider at {issuer} says its issuer is {config.get('issuer')!r}")
     if not config.get("jwks_uri"):
         raise AuthError(f"the configuration published at {issuer} has no jwks_uri")
-    config["jwks_client"] = jwt.PyJWKClient(config["jwks_uri"])
+    keys_url, keys_headers = reach(config["jwks_uri"], issuer, endpoint)
+    config["jwks_client"] = jwt.PyJWKClient(keys_url, headers=keys_headers, ssl_context=trust)
+    config["trust"] = trust
     return config
 
 
@@ -247,7 +270,9 @@ class Auth:
     def provider(self) -> dict:
         """The provider's published configuration, fetched once."""
         if self._provider is None:
-            self._provider = discover(self.issuer)
+            self._provider = discover(
+                self.issuer, self.settings.oidc_ca_bundle, self.settings.oidc_endpoint_url
+            )
         return self._provider
 
     def _endpoint(self, name: str) -> str:
@@ -255,6 +280,26 @@ class Auth:
         if not endpoint:
             raise AuthError(f"the sign-in provider's configuration has no {name}")
         return endpoint
+
+    def sign_out_url(self, return_to: str) -> str | None:
+        """Where to send the browser so the provider forgets it too, coming back to
+        ``return_to`` afterwards; None if the provider offers no such thing. Without this,
+        "sign in again" would let the person straight back in with no password."""
+        if self.kind != "oidc":
+            return None
+        try:
+            endpoint = self.provider().get("end_session_endpoint")
+        except AuthError:
+            return None
+        if not endpoint:
+            return None
+        # The standard asks for post_logout_redirect_uri; Cognito calls it logout_uri.
+        cognito = urlsplit(self.issuer).hostname.startswith("cognito-idp.") or bool(
+            self.settings.oidc_cognito
+        )
+        name = "logout_uri" if cognito else "post_logout_redirect_uri"
+        separator = "&" if "?" in endpoint else "?"
+        return f"{endpoint}{separator}{urlencode({'client_id': self.client_id, name: return_to})}"
 
     def begin_login(self, redirect_uri: str, **carry: str) -> tuple[str, str]:
         """Start a sign-in: (URL to send the browser to, value for the sign-in cookie).
@@ -302,8 +347,14 @@ class Auth:
         }
         secret = self.settings.oidc_client_secret
         try:
+            trust = self.provider()["trust"]
+            url, headers = reach(
+                self._endpoint("token_endpoint"), self.issuer, self.settings.oidc_endpoint_url
+            )
             response = httpx.post(
-                self._endpoint("token_endpoint"),
+                url,
+                headers=headers,
+                **({"verify": trust} if trust else {}),
                 data=form,
                 auth=(self.client_id, secret) if secret else None,
                 timeout=10,
