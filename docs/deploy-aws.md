@@ -42,6 +42,11 @@ Not proven, because the emulator cannot do it:
   the VPC endpoints.
 - **Timings and limits**: cold start, IAM's delay before a new role is usable, quotas.
 
+One caveat about the emulator itself: it is installed from AWS's "latest" package, which
+cannot be pinned to a version and changes often. CI runs daily on `main` and prints the
+emulator's version, so that when a new emulator changes something under the tests it is
+seen there rather than in an unrelated pull request.
+
 `task verify-aws` (below) checks a real deployment. Please report what breaks.
 
 ## What you need first
