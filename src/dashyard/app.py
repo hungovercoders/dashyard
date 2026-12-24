@@ -61,6 +61,7 @@ SWEEP_SECONDS = 15  # how often idle dashboards are looked for
 ROUTE_CACHE_SECONDS = 15
 SPEC_CACHE_SECONDS = 5
 SPEC_CACHE_SIZE = 1024
+USAGE_EVENTS = ("session.opened", "container.started", "container.stopped")
 ENDED_CACHE_SECONDS = 30  # how long "sign this person out everywhere" takes to bite
 LOG_LINES = 200  # how much of a container's output the admin UI shows
 LOG_BYTES = 64 * 1024  # and how much of it is kept when the container stops
@@ -264,9 +265,13 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
             **detail,
         }
 
+        at = time.time()
+
         def write() -> None:
             try:
                 storage.put_audit(record)
+                if dashboard and event in USAGE_EVENTS:  # counted here, never per request
+                    storage.record_usage(dashboard, event, who, at)
             except Exception:  # noqa: BLE001 - losing a record must not break anything else
                 log.exception("could not write audit record %s", record)
 
@@ -863,6 +868,24 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
             "error": inst.error if inst else None,
         }
 
+    def usage_of(spec: DashboardSpec) -> dict:
+        """Who opened a dashboard and how long it ran, over the last 30 days."""
+        audit_flush()  # what just happened is counted too
+        found = contract.summarize_usage(
+            storage.get_usage(spec.name), time.time(), spec.cpu, spec.memory
+        )
+        priced = settings.vcpu_hour_price or settings.gb_hour_price
+        found["estimated_cost"] = (
+            round(
+                found["vcpu_hours"] * settings.vcpu_hour_price
+                + found["gb_hours"] * settings.gb_hour_price,
+                2,
+            )
+            if priced
+            else None
+        )
+        return found
+
     # --- the gateway: a dashboard's own host ------------------------------------------
 
     def dashboard_name(connection: Request | WebSocket) -> str:
@@ -1133,6 +1156,10 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         audit_flush()
         return storage.list_audit("_system")
 
+    @admin.get("/api/dashboards/{name}/usage")
+    def api_usage(name: Name):
+        return usage_of(get_spec(name))
+
     @admin.get("/api/dashboards/{name}/logs")
     def api_logs(name: Name):
         get_spec(name)
@@ -1165,7 +1192,9 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         if host_kind(request) in ("apex", "login"):
             return RedirectResponse(settings.url("admin"), status_code=307)
         admin_viewer(request)
-        dashboards = [view(s, instance(s.name)) for s in storage.list_dashboards()]
+        dashboards = [
+            {**view(s, instance(s.name)), "usage": usage_of(s)} for s in storage.list_dashboards()
+        ]
         return page(
             request, "dashboards.html", dashboards=dashboards,
             signed_out=request.query_params.get("signed_out"),
@@ -1243,6 +1272,10 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
     def ui_activity(request: Request, name: Name):
         audit_flush()
         return page(request, "_activity.html", name=name, events=storage.list_audit(name))
+
+    @admin.get("/dashboards/{name}/usage", response_class=HTMLResponse)
+    def ui_usage(request: Request, name: Name):
+        return page(request, "_usage.html", name=name, usage=usage_of(get_spec(name)))
 
     @admin.get("/dashboards/{name}/logs", response_class=HTMLResponse)
     def ui_logs(request: Request, name: Name):

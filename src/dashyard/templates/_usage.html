@@ -1,0 +1,18 @@
+<div id="usage" class="card scroll">
+  <div class="facts">
+    <div><dt>Last opened</dt><dd>{{ usage.last_opened.strftime("%Y-%m-%d %H:%M UTC") if usage.last_opened else "never" }}</dd></div>
+    <div><dt>Viewers</dt><dd>{{ usage.viewers }}</dd></div>
+    <div><dt>Sessions</dt><dd>{{ usage.sessions }}</dd></div>
+    <div><dt>Ran for</dt><dd>{{ usage.running_hours }} h</dd></div>
+    <div><dt>Fargate</dt><dd>{{ usage.vcpu_hours }} vCPU-hours, {{ usage.gb_hours }} GB-hours</dd></div>
+    {% if usage.estimated_cost is not none %}<div><dt>Estimated cost</dt><dd>{{ "%.2f" | format(usage.estimated_cost) }}</dd></div>{% endif %}
+  </div>
+  {% if usage.by_day %}
+  <table>
+    <tr><th>Day (UTC)</th><th>Viewers</th><th>Sessions</th><th>Ran for</th></tr>
+    {% for d in usage.by_day[:14] %}
+    <tr><td class="mono">{{ d.day }}</td><td>{{ d.viewers }}</td><td>{{ d.sessions }}</td><td>{{ d.running_hours }} h</td></tr>
+    {% endfor %}
+  </table>
+  {% endif %}
+</div>

@@ -3,6 +3,7 @@
 See docs/dashboard-contract.md. Validation reports every problem at once, in plain words.
 """
 
+import hashlib
 import re
 import secrets
 from dataclasses import dataclass
@@ -385,6 +386,93 @@ DASHBOARDS_PREFIX = "dashboards/"
 
 def dashboard_key(name: str) -> str:
     return f"{DASHBOARDS_PREFIX}{name}/dashboard.yaml"
+
+
+# --- usage: a small running summary per dashboard, updated only when something happens ---
+
+USAGE_DAYS = 90  # how much history a dashboard's summary keeps
+
+
+def usage_key(name: str) -> str:
+    return f"{DASHBOARDS_PREFIX}{name}/usage.json"
+
+
+def _day(moment: float) -> str:
+    return datetime.fromtimestamp(moment, UTC).strftime("%Y-%m-%d")
+
+
+def _add_running(usage: dict, start: float, end: float) -> None:
+    """Count the seconds from ``start`` to ``end`` against the (UTC) days they fell on."""
+    while start < end:
+        midnight = (
+            datetime.fromtimestamp(start, UTC)
+            .replace(hour=0, minute=0, second=0, microsecond=0)
+            .timestamp()
+            + 86400
+        )
+        upto = min(end, midnight)
+        day = usage["days"].setdefault(_day(start), {})
+        day["seconds"] = day.get("seconds", 0) + (upto - start)
+        start = upto
+
+
+def apply_usage(usage: dict, event: str, who: str, at: float) -> dict:
+    """Bring a dashboard's usage summary up to date with one event. Returns it.
+
+    ``{"days": {"2026-12-24": {"sessions": 3, "viewers": [...], "seconds": 5400.0}},
+    "last_opened": <time>, "running_since": <time or None>}``. Viewers are kept as short
+    digests: enough to count distinct people, not a list of who looked."""
+    usage.setdefault("days", {})
+    if event == "session.opened":
+        day = usage["days"].setdefault(_day(at), {})
+        day["sessions"] = day.get("sessions", 0) + 1
+        digest = hashlib.sha256(who.strip().lower().encode()).hexdigest()[:16]
+        day["viewers"] = sorted({*day.get("viewers", []), digest})
+        usage["last_opened"] = at
+    elif event == "container.started":
+        if usage.get("running_since"):  # a stop was missed: count up to this start
+            _add_running(usage, usage["running_since"], at)
+        usage["running_since"] = at
+    elif event == "container.stopped" and usage.get("running_since"):
+        _add_running(usage, usage["running_since"], at)
+        usage["running_since"] = None
+    oldest = _day(at - USAGE_DAYS * 86400)
+    usage["days"] = {d: v for d, v in usage["days"].items() if d >= oldest}
+    return usage
+
+
+def summarize_usage(usage: dict, now: float, cpu: int, memory: int, days: int = 30) -> dict:
+    """The last ``days`` days of a usage summary, as the admin UI and API show it.
+
+    Running time includes a container that is running now. ``vcpu_hours`` and ``gb_hours``
+    are what Fargate bills by, for the dashboard's current size."""
+    counted = {d: dict(v) for d, v in usage.get("days", {}).items()}
+    if usage.get("running_since"):
+        scratch = {"days": counted}
+        _add_running(scratch, usage["running_since"], now)
+    since = _day(now - (days - 1) * 86400)
+    recent = {d: v for d, v in counted.items() if d >= since}
+    hours = sum(v.get("seconds", 0) for v in recent.values()) / 3600
+    return {
+        "days": days,
+        "last_opened": (
+            datetime.fromtimestamp(usage["last_opened"], UTC) if usage.get("last_opened") else None
+        ),
+        "viewers": len({p for v in recent.values() for p in v.get("viewers", [])}),
+        "sessions": sum(v.get("sessions", 0) for v in recent.values()),
+        "running_hours": round(hours, 2),
+        "vcpu_hours": round(hours * cpu / 1024, 2),
+        "gb_hours": round(hours * memory / 1024, 2),
+        "by_day": [
+            {
+                "day": d,
+                "sessions": v.get("sessions", 0),
+                "viewers": len(v.get("viewers", [])),
+                "running_hours": round(v.get("seconds", 0) / 3600, 2),
+            }
+            for d, v in sorted(recent.items(), reverse=True)
+        ],
+    }
 
 
 def log_key(name: str) -> str:

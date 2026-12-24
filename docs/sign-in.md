@@ -223,6 +223,23 @@ dashboard. In AWS they are kept for a year.
 Records are written in the background, so a failure to write one never fails the request
 that caused it; it is logged instead.
 
+## Usage
+
+From the same events dashyard keeps a small summary per dashboard, shown in the admin
+UI's list and on each dashboard's page, and at `GET /api/dashboards/<name>/usage`: when it
+was last opened, how many distinct people opened it and how many sessions there were in
+the last 30 days, and how long its container ran, by day.
+
+- It is counted when a session opens and when a container starts or stops, never per
+  request. Running time is accurate to within dashyard's 15-second sweep, and survives a
+  restart of dashyard.
+- People are counted, not listed: the summary holds a short digest per viewer, not their
+  address. Who opened what, by name, is in the audit log.
+- Running time is also given in vCPU-hours and GB-hours, which is what Fargate bills by.
+  Set `DASHYARD_VCPU_HOUR_PRICE` and `DASHYARD_GB_HOUR_PRICE` to your region's prices to
+  see an estimated cost; dashyard does not guess them. The estimate covers the
+  dashboard's container only, at its current size.
+
 ## Telling the container who is looking
 
 Every forwarded request carries `X-Dashyard-Viewer`: a JWT signed by dashyard (ES256)

@@ -33,6 +33,13 @@ class Settings:
     require_digests: bool = field(
         default_factory=lambda: _env("DASHYARD_REQUIRE_DIGESTS") == "true"
     )
+    # What Fargate charges where this runs, to turn a dashboard's running time into an
+    # estimated cost in the admin UI. Unset (prices differ by region and change): running
+    # time is shown in vCPU-hours and GB-hours instead.
+    vcpu_hour_price: float = field(
+        default_factory=lambda: float(_env("DASHYARD_VCPU_HOUR_PRICE") or 0)
+    )
+    gb_hour_price: float = field(default_factory=lambda: float(_env("DASHYARD_GB_HOUR_PRICE") or 0))
     # A container that has not answered an HTTP request this long after starting is stopped.
     start_timeout_seconds: int = field(
         default_factory=lambda: int(_env("DASHYARD_START_TIMEOUT_SECONDS", "300"))

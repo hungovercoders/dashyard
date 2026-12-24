@@ -155,6 +155,20 @@ class Storage:
         for key in (contract.instance_key(name), contract.log_key(name)):
             self.s3.delete_object(Bucket=self.bucket, Key=key)
 
+    # usage: who opened a dashboard and how long it ran (see contract.apply_usage)
+
+    def get_usage(self, name: str) -> dict:
+        return json.loads(self._get(contract.usage_key(name)) or "{}")
+
+    def record_usage(self, name: str, event: str, who: str, at: float) -> None:
+        """Count one event, without losing one counted by another process meanwhile."""
+        self._update(
+            contract.usage_key(name),
+            "application/json",
+            lambda text: json.dumps(contract.apply_usage(json.loads(text), event, who, at)),
+            "{}",
+        )
+
     # the last output of a dashboard's previous container, kept when it stops
 
     def put_log(self, name: str, text: str) -> None:

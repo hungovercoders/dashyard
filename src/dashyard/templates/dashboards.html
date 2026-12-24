@@ -9,7 +9,8 @@
 <div class="card scroll">
   {% if dashboards %}
   <table>
-    <tr><th>Name</th><th>State</th><th>Address</th><th>Image</th><th>Who may view</th></tr>
+    <tr><th>Name</th><th>State</th><th>Address</th><th>Who may view</th>
+        <th>Last opened</th><th>Viewers, 30 days</th><th>Ran, 30 days</th></tr>
     {% for d in dashboards %}
     <tr>
       <td><a href="/dashboards/{{ d.name }}">{{ d.name }}</a></td>
@@ -17,8 +18,10 @@
           {% else %}<span class="status {{ d.status }}">{{ d.status }}</span>{% endif %}
           {% if d.always_on %}<span class="sub"> · always on</span>{% endif %}</td>
       <td><a href="{{ d.url }}" target="_blank" rel="noopener">{{ d.url }}</a></td>
-      <td class="mono">{{ d.image }}</td>
       <td>{{ d.access.groups | join(", ") }}</td>
+      <td>{{ d.usage.last_opened.strftime("%Y-%m-%d") if d.usage.last_opened else "never" }}</td>
+      <td>{{ d.usage.viewers }}</td>
+      <td>{{ d.usage.running_hours }} h</td>
     </tr>
     {% endfor %}
   </table>
