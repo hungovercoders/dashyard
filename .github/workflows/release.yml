@@ -1,0 +1,87 @@
+name: Release
+
+# Pushing a tag like v0.1.0 tests that commit, publishes dashyard's image to Amazon ECR
+# Public, and creates a GitHub release from that version's section of CHANGELOG.md.
+#
+# Set up once, in this repository's settings (Secrets and variables > Actions > Variables):
+#   RELEASE_ROLE_ARN   an IAM role GitHub Actions may assume from this repository, allowed
+#                      to push to the public repository below
+#   ECR_PUBLIC_ALIAS   the registry alias, as in public.ecr.aws/<alias>/dashyard
+# and create the public repository "dashyard" in ECR Public (us-east-1). See docs/releasing.md.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    name: Checks
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    name: Publish
+    needs: checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write # to create the release
+      id-token: write # to assume the AWS role, with no stored keys
+    env:
+      IMAGE: public.ecr.aws/${{ vars.ECR_PUBLIC_ALIAS }}/dashyard
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag is this checkout's version, and the changelog describes it
+        run: |
+          python3 scripts/release.py check-tag "$GITHUB_REF_NAME"
+          python3 scripts/release.py notes "${GITHUB_REF_NAME#v}" > notes.md
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.RELEASE_ROLE_ARN }}
+          aws-region: us-east-1 # ECR Public lives here
+      - uses: aws-actions/amazon-ecr-login@v2
+        with:
+          registry-type: public
+      - name: Build and push
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          if docker buildx imagetools inspect "$IMAGE:$version" > /dev/null 2>&1; then
+            echo "$IMAGE:$version is already published; a release is never replaced" >&2
+            exit 1
+          fi
+          # The base image by digest, so the release says exactly what it was built on.
+          base="python:3.12-slim@$(docker buildx imagetools inspect python:3.12-slim --format '{{.Manifest.Digest}}')"
+          docker buildx create --use > /dev/null
+          docker buildx build . \
+            --platform linux/amd64 \
+            --build-arg "BASE_IMAGE=$base" \
+            --label "org.opencontainers.image.version=$version" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.licenses=Apache-2.0" \
+            --sbom=true --provenance=true \
+            --tag "$IMAGE:$version" \
+            --metadata-file built.json \
+            --push
+          digest="$(python3 -c 'import json; print(json.load(open("built.json"))["containerimage.digest"])')"
+          {
+            echo
+            echo "### Image"
+            echo
+            echo '```'
+            echo "$IMAGE:$version"
+            echo "$IMAGE@$digest"
+            echo '```'
+            echo
+            echo "Built on \`$base\`. The image carries a list of what it contains (an SBOM attestation)."
+          } >> notes.md
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file notes.md --verify-tag
