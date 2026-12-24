@@ -93,6 +93,9 @@ One small FastAPI app. The `Host` header decides which part of it answers:
 - [Sign-in](docs/sign-in.md): OpenID Connect, sessions, and what protects dashboards from
   each other.
 - [Deploying to AWS](docs/deploy-aws.md), and deploying dashboards from GitHub Actions.
+- [Security](docs/security.md): what dashyard can do in your account, for whoever decides
+  whether to deploy it. To report a vulnerability, see [SECURITY.md](SECURITY.md).
+- [Contributing](CONTRIBUTING.md).
 
 ## Commands
 
