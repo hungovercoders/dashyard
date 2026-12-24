@@ -8,6 +8,7 @@ import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
@@ -65,6 +66,53 @@ class Access(_Strict):
         return v
 
 
+DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]  # as datetime.weekday() counts them
+Day = Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+CLOCK = r"^([01][0-9]|2[0-3]):[0-5][0-9]$"
+
+
+class WarmWindow(_Strict):
+    """A stretch of the week during which a dashboard is kept running, so that nobody
+    waits for it to start: between ``from`` and ``to`` on ``days``, in ``timezone``."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    days: list[Day] = Field(default_factory=lambda: list(DAYS), min_length=1)
+    start: str = Field(alias="from", pattern=CLOCK)
+    end: str = Field(alias="to", pattern=CLOCK)
+    timezone: str = "UTC"
+
+    @field_validator("start", "end", mode="before")
+    @classmethod
+    def _clock(cls, v):
+        # YAML reads an unquoted 08:30 as the number 510 (sexagesimal). Say what to do.
+        if isinstance(v, int):
+            raise ValueError('write times in quotes, like "08:30"')
+        return v
+
+    @field_validator("timezone")
+    @classmethod
+    def _timezone(cls, v: str) -> str:
+        try:
+            ZoneInfo(v)
+        except (ZoneInfoNotFoundError, ValueError) as e:
+            raise ValueError(f"'{v}' is not a time zone name like Europe/London or UTC") from e
+        return v
+
+    @model_validator(mode="after")
+    def _order(self) -> "WarmWindow":
+        if self.start >= self.end:
+            raise ValueError(
+                "'from' must be earlier than 'to' on the same day; for a window that runs "
+                "past midnight, write two"
+            )
+        return self
+
+    def covers(self, moment: datetime) -> bool:
+        local = moment.astimezone(ZoneInfo(self.timezone))
+        return DAYS[local.weekday()] in self.days and self.start <= f"{local:%H:%M}" < self.end
+
+
 def split_s3_uri(uri: str) -> tuple[str, str]:
     """``s3://bucket/some/prefix/`` -> ``("bucket", "some/prefix/")``."""
     bucket, _, prefix = uri.removeprefix("s3://").partition("/")
@@ -82,6 +130,9 @@ class DashboardSpec(_Strict):
     # Stopped after this long with no requests and no open WebSocket.
     idle_timeout_seconds: int = Field(default=300, ge=60, le=86400)
     always_on: bool = False
+    # Times of the week to keep it running whether or not anyone is looking. Outside them
+    # it scales to zero as usual.
+    keep_warm: list[WarmWindow] = Field(default_factory=list, max_length=20)
     # How dashyard decides the container is ready. Left out: any answer to a request for
     # "/" counts, even a slow one. Given: only a 2xx or 3xx answer from this path does.
     health_path: str | None = Field(
@@ -145,6 +196,10 @@ class DashboardSpec(_Strict):
                     "env values are stored and shown as plain text"
                 )
         return v
+
+    def kept_up(self, moment: datetime) -> bool:
+        """True if dashyard should have this running at ``moment`` without any visitor."""
+        return self.always_on or any(window.covers(moment) for window in self.keep_warm)
 
     @model_validator(mode="after")
     def _size(self) -> "DashboardSpec":

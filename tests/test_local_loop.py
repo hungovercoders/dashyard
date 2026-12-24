@@ -1,7 +1,7 @@
 """The local loop: register a dashboard, open its address, and it is started and proxied."""
 
 import time
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 from conftest import HTML, dashboard_yaml, register, websocket
 
@@ -338,3 +338,57 @@ def test_logs_that_cannot_be_read_are_reported_not_fatal(admin, on, runner):
     assert "could not read the logs" in ui.get("/dashboards/sales/logs").text
     assert admin.post("/api/dashboards/sales/stop").json()["status"] == "stopped"  # still stops
     assert not runner.apps
+
+
+WORKDAY = [{"days": ["mon"], "from": "08:30", "to": "18:00"}]
+
+
+def next_monday(hour: int) -> float:
+    """That hour (UTC) on the first Monday after today: always in the future, whenever the
+    tests run, so "idle since then" never depends on the calendar."""
+    today = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    monday = today + timedelta(days=7 - today.weekday())
+    return (monday + timedelta(hours=hour)).timestamp()
+
+
+MONDAY_9AM, MONDAY_7PM = next_monday(9), next_monday(19)
+
+
+def test_inside_a_keep_warm_window_it_is_started_and_kept_without_a_visitor(admin, app, runner):
+    register(admin, dashboard_yaml(keep_warm=WORKDAY, idle_timeout_seconds=60))
+    assert app.state.sweep(MONDAY_7PM) == [] and not runner.started  # outside: left alone
+    assert app.state.sweep(MONDAY_9AM) == []
+    assert len(runner.started) == 1  # inside: started with nobody asking
+    assert runner.started[0]["job"].timeout_seconds is not None  # unlike always_on, still bounded
+    assert app.state.sweep(MONDAY_9AM + 3600) == []  # an hour idle, still inside: kept
+    assert admin.get("/api/dashboards/sales").json()["status"] == "running"
+    started = [
+        e
+        for e in admin.get("/api/dashboards/sales/audit").json()
+        if e["event"] == "container.started"
+    ]
+    assert started[0]["who"] == "dashyard, because it is inside a keep_warm window"
+
+
+def test_outside_its_windows_a_keep_warm_dashboard_scales_to_zero_as_usual(
+    admin, on, app, runner, monkeypatch
+):
+    register(admin, dashboard_yaml(keep_warm=WORKDAY, idle_timeout_seconds=60))
+    app.state.sweep(MONDAY_9AM)
+    app.state.usage["sales"]["last"] = MONDAY_9AM  # last used at nine that morning
+    assert app.state.sweep(MONDAY_7PM) == ["sales"]  # the window has closed and nobody is using it
+    assert not runner.apps
+    assert app.state.sweep(MONDAY_7PM + 30) == [] and len(runner.started) == 1  # and it stays down
+    on("sales").get("/")  # a visit outside the window still wakes it
+    assert len(runner.started) == 2
+
+
+def test_a_keep_warm_dashboard_that_crashes_is_restarted_inside_its_window_only(admin, app, runner):
+    register(admin, dashboard_yaml(keep_warm=WORKDAY))
+    app.state.sweep(MONDAY_9AM)
+    runner.states[runner.started[0]["instance_id"]] = RunState(False, 1, "boom")
+    app.state.sweep(MONDAY_7PM)  # noticed outside the window: nothing restarts it
+    assert "boom" in admin.get("/api/dashboards/sales").json()["error"]
+    assert len(runner.started) == 1
+    app.state.sweep(MONDAY_9AM + 7 * 86400)  # the next window opens: it is brought back
+    assert len(runner.started) == 2

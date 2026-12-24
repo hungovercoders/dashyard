@@ -761,8 +761,8 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
             return inst
 
     def sweep(now: float | None = None) -> list[str]:
-        """Stop dashboards nobody has used for their idle timeout, and keep the always_on
-        ones up. Returns the names it stopped."""
+        """Stop dashboards nobody has used for their idle timeout, and keep up the ones
+        that are always_on or inside a keep_warm window. Returns the names it stopped."""
         now = now or time.time()
         idle = []
         listed = storage.list_dashboards()
@@ -782,7 +782,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
                     if seen > (inst.last_used or 0) + 1:
                         inst.last_used = seen
                         storage.put_instance(inst)
-                if spec.always_on:
+                if spec.kept_up(datetime.fromtimestamp(now, UTC)):
                     retry = inst is None or not (
                         inst.held
                         or (
@@ -792,7 +792,8 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
                         )
                     )
                     if not live and retry:
-                        start(spec, "dashyard, because it is always_on")
+                        reason = "always_on" if spec.always_on else "inside a keep_warm window"
+                        start(spec, f"dashyard, because it is {reason}")
                 elif live and used and not used["sockets"]:
                     last = max(used["last"], inst.last_used or 0)
                     if now - last > spec.idle_timeout_seconds:
@@ -806,8 +807,9 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         """What the API returns and the templates render for one dashboard."""
         live = inst is not None and inst.status != "stopped"
         return {
-            **spec.model_dump(),
+            **spec.model_dump(by_alias=True),
             "url": settings.url(spec.name),
+            "kept_up": spec.kept_up(datetime.now(UTC)),
             "status": inst.status if inst else "stopped",
             "started_at": inst.started_at if live else None,
             "error": inst.error if inst else None,

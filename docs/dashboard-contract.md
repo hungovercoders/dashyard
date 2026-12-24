@@ -32,6 +32,7 @@ env: { REGION_FILTER: "EMEA" }   # plain settings; no secrets in v0
 | `memory` | no | `512` | MiB, and a size Fargate allows for that `cpu` (see below). |
 | `idle_timeout_seconds` | no | `300` | 60-86400. The container is stopped after this long with no request and no open WebSocket. |
 | `always_on` | no | `false` | `true` keeps one container running whether or not anyone is looking. |
+| `keep_warm` | no | `[]` | Times of the week to keep it running without a visitor; see below. |
 | `health_path` | no | | A path starting with `/`. dashyard requests it to decide the container is ready, and only a 2xx or 3xx answer counts. Without it, any answer to `/` counts. |
 | `start_timeout_seconds` | no | `300` | 10-3600. How long the container may take to become ready before it is stopped as failed. |
 | `env` | no | `{}` | Environment variables, as text. Names may not start with `AWS_` or `DASHYARD_`, and may not look like secrets (see below). |
@@ -173,6 +174,24 @@ For Streamlit that is `--server.enableCORS false --server.enableXsrfProtection f
 - **`always_on`.** dashyard starts it without waiting for a visitor, never stops it for
   being idle, and restarts it after a failure (waiting a minute between attempts).
   Stopping it from the admin UI holds it stopped until someone starts or opens it.
+- **`keep_warm`.** A stopped dashboard takes as long to come back as a container takes to
+  start. To spare people that wait when they are most likely to look, without paying for
+  `always_on`, list the times to keep it up:
+
+  ```yaml
+  keep_warm:
+    - days: [mon, tue, wed, thu, fri]   # left out: every day
+      from: "08:30"                      # in quotes: YAML reads a bare 08:30 as a number
+      to: "18:00"
+      timezone: Europe/London            # left out: UTC
+  ```
+
+  Inside a window dashyard starts it without waiting for a visitor, does not stop it for
+  being idle, and restarts it after a failure, exactly as for `always_on`. Outside every
+  window it scales to zero as usual. A window is within one day; for one that runs past
+  midnight, write two. Daylight saving is followed, because the times are local to
+  `timezone`. dashyard looks every 15 seconds, so a window opens and closes to within
+  that.
 - **Changes.** Saving a changed `dashboard.yaml` stops the running container; the next
   start uses the new definition. If two people edit the same dashboard in the admin UI
   at once, the second save is refused and says so, rather than overwriting the first. A

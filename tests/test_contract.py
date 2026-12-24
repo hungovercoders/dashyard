@@ -1,5 +1,7 @@
 """dashboard.yaml is validated up front, and every problem is reported at once."""
 
+from datetime import UTC, datetime
+
 import pytest
 from conftest import dashboard_yaml, register
 
@@ -226,3 +228,76 @@ def test_health_path_and_start_timeout():
 def test_not_yaml_and_not_a_mapping():
     assert "not valid YAML" in errors("name: [unclosed")[0]
     assert "must be a mapping" in errors("- just\n- a list")[0]
+
+
+def moment(text: str) -> datetime:
+    return datetime.fromisoformat(text).replace(tzinfo=UTC)
+
+
+def test_keep_warm_windows():
+    spec = parse_dashboard(
+        dashboard_yaml(
+            keep_warm=[
+                {
+                    "days": ["mon", "tue", "wed", "thu", "fri"],
+                    "from": "08:30",
+                    "to": "18:00",
+                    "timezone": "Europe/London",
+                },
+                {"days": ["sat"], "from": "10:00", "to": "12:00"},
+            ]
+        )
+    )
+    # Winter: London is on UTC. 2026-12-14 is a Monday.
+    assert not spec.kept_up(moment("2026-12-14T08:29:59"))
+    assert spec.kept_up(moment("2026-12-14T08:30:00"))
+    assert spec.kept_up(moment("2026-12-14T17:59:59"))
+    assert not spec.kept_up(moment("2026-12-14T18:00:00"))
+    assert not spec.kept_up(moment("2026-12-13T12:00:00"))  # Sunday
+    assert spec.kept_up(moment("2026-12-19T11:00:00")) and not spec.kept_up(
+        moment("2026-12-19T12:00:00")
+    )
+    # Summer: London is an hour ahead of UTC, so 08:30 there is 07:30 UTC. 2026-06-15 is a Monday.
+    assert spec.kept_up(moment("2026-06-15T07:30:00")) and not spec.kept_up(
+        moment("2026-06-15T07:29:00")
+    )
+    assert not spec.kept_up(moment("2026-06-15T17:00:00"))  # 18:00 in London
+    # Late on a Friday in New York is already Saturday in UTC: the day is the local one.
+    ny = parse_dashboard(
+        dashboard_yaml(
+            keep_warm=[
+                {"days": ["fri"], "from": "20:00", "to": "23:00", "timezone": "America/New_York"}
+            ]
+        )
+    )
+    assert ny.kept_up(moment("2026-12-19T02:00:00")) and not ny.kept_up(
+        moment("2026-12-18T02:00:00")
+    )
+
+    assert not parse_dashboard(dashboard_yaml()).kept_up(moment("2026-12-14T09:00:00"))
+    assert parse_dashboard(dashboard_yaml(always_on=True)).kept_up(moment("2026-12-13T03:00:00"))
+    every_day = parse_dashboard(dashboard_yaml(keep_warm=[{"from": "00:00", "to": "23:59"}]))
+    assert every_day.kept_up(moment("2026-12-13T03:00:00"))
+
+
+@pytest.mark.parametrize(
+    "window, problem",
+    [
+        ({"from": "18:00", "to": "08:30"}, "earlier than 'to'"),
+        ({"from": "09:00", "to": "09:00"}, "earlier than 'to'"),
+        ({"from": "9:00", "to": "18:00"}, "keep_warm.0.from"),
+        ({"from": "09:00", "to": "24:00"}, "keep_warm.0.to"),
+        ({"from": "09:00"}, "keep_warm.0.to"),
+        ({"from": "09:00", "to": "18:00", "timezone": "Mars/Olympus"}, "not a time zone"),
+        ({"from": "09:00", "to": "18:00", "days": ["monday"]}, "keep_warm.0.days"),
+        ({"from": "09:00", "to": "18:00", "days": []}, "keep_warm.0.days"),
+        ({"from": "09:00", "to": "18:00", "until": "x"}, "until"),
+    ],
+)
+def test_keep_warm_mistakes_are_explained(window, problem):
+    assert problem in "\n".join(errors(dashboard_yaml(keep_warm=[window])))
+
+
+def test_an_unquoted_time_is_explained_rather_than_misread():
+    text = "name: a\nimage: a:1\nport: 80\naccess: {groups: [g]}\nkeep_warm:\n  - from: 08:30\n    to: 18:00\n"
+    assert 'write times in quotes, like "08:30"' in "\n".join(errors(text))
