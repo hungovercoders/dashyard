@@ -45,6 +45,9 @@ class DashyardStack(Stack):
         require_digests: str | None = None,
         oidc_groups_claim: str | None = None,
         admin_groups: str | None = None,
+        github_repositories: str | None = None,
+        github_oidc_provider_arn: str | None = None,
+        private_dashboards: str | None = None,
         **kwargs,
     ) -> None:
         super().__init__(scope, id, **kwargs)
@@ -81,6 +84,23 @@ class DashyardStack(Stack):
             raise StackConfigError("\n".join(["these are required:", *missing]))
         if require_digests not in (None, "true", "false"):
             raise StackConfigError("require_digests: say true or false (the default is true)")
+        if private_dashboards not in (None, "true", "false"):
+            raise StackConfigError("private_dashboards: say true or false (the default is false)")
+        private = private_dashboards == "true"
+        registries = [r.strip() for r in (image_registries or "").split(",") if r.strip()]
+        if private and registries:
+            raise StackConfigError(
+                "private_dashboards=true and image_registries cannot be combined: dashboards "
+                "without a route to the internet can only pull from this stack's ECR repository"
+            )
+        pushers = [r.strip() for r in (github_repositories or "").split(",") if r.strip()]
+        for repository in pushers:
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
+                raise StackConfigError(
+                    f"github_repositories: '{repository}' is not owner/name (no wildcards)"
+                )
+        if github_oidc_provider_arn and not pushers:
+            raise StackConfigError("github_oidc_provider_arn needs github_repositories")
         any_bucket = "*" in buckets
         for bucket in buckets:
             if bucket != "*" and not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", bucket):
@@ -92,7 +112,17 @@ class DashyardStack(Stack):
             max_azs=2,
             nat_gateways=0,
             subnet_configuration=[
-                ec2.SubnetConfiguration(name="public", subnet_type=ec2.SubnetType.PUBLIC)
+                ec2.SubnetConfiguration(name="public", subnet_type=ec2.SubnetType.PUBLIC),
+                # With private_dashboards: subnets with no route to the internet at all.
+                *(
+                    [
+                        ec2.SubnetConfiguration(
+                            name="dashboards", subnet_type=ec2.SubnetType.PRIVATE_ISOLATED
+                        )
+                    ]
+                    if private
+                    else []
+                ),
             ],
         )
         # dashyard's own state: dashboard definitions, instance records, its signing secret.
@@ -107,7 +137,6 @@ class DashyardStack(Stack):
             lifecycle_rules=[s3.LifecycleRule(prefix="audit/", expiration=Duration.days(365))],
         )
         repo = ecr.Repository(self, "Dashboards", removal_policy=RemovalPolicy.RETAIN)
-        registries = [r.strip() for r in (image_registries or "").split(",") if r.strip()]
         cluster = ecs.Cluster(self, "Cluster", vpc=vpc)
 
         # --- the task template ---------------------------------------------------------
@@ -148,7 +177,16 @@ class DashyardStack(Stack):
         # exits after TIMEOUT_SECONDS, which makes ECS stop the whole task.
         template.add_container(
             "timeout",
-            image=ecs.ContainerImage.from_registry(BUSYBOX),
+            # In private subnets a public registry is out of reach: use a copy in this
+            # account's registry instead (infra/sidecar).
+            image=(
+                ecs.ContainerImage.from_asset(
+                    str(Path(__file__).parent / "sidecar"),
+                    platform=ecr_assets.Platform.LINUX_AMD64,
+                )
+                if private
+                else ecs.ContainerImage.from_registry(BUSYBOX)
+            ),
             essential=True,
             readonly_root_filesystem=True,
             memory_reservation_mib=16,
@@ -169,6 +207,44 @@ class DashyardStack(Stack):
             description="dashyard dashboards: inbound from dashyard only",
             allow_all_outbound=True,
         )
+
+        # --- private dashboards: no way out except to AWS services they need --------------
+        # The subnets have no internet gateway and no NAT. What a task needs is reached
+        # through VPC endpoints: its image (ECR), its logs (CloudWatch Logs) and S3.
+        dashboard_subnets = vpc.public_subnets
+        if private:
+            isolated = ec2.SubnetSelection(subnet_type=ec2.SubnetType.PRIVATE_ISOLATED)
+            dashboard_subnets = vpc.isolated_subnets
+            for name, service in (
+                ("EcrApi", ec2.InterfaceVpcEndpointAwsService.ECR),
+                ("EcrDocker", ec2.InterfaceVpcEndpointAwsService.ECR_DOCKER),
+                ("Logs", ec2.InterfaceVpcEndpointAwsService.CLOUDWATCH_LOGS),
+            ):
+                vpc.add_interface_endpoint(name, service=service, subnets=isolated)
+            s3_endpoint = vpc.add_gateway_endpoint(
+                "S3", service=ec2.GatewayVpcEndpointAwsService.S3, subnets=[isolated]
+            )
+            if not any_bucket:
+                # S3 is one service for every account, so an open endpoint would let a
+                # container send data to a bucket of its author's with keys it brought
+                # along. Only the allowed data buckets can be reached, and only to read;
+                # plus the bucket ECR keeps image layers in.
+                s3_endpoint.add_to_policy(
+                    iam.PolicyStatement(
+                        principals=[iam.AnyPrincipal()],
+                        actions=["s3:GetObject", "s3:ListBucket", "s3:GetBucketLocation"],
+                        resources=[
+                            f"arn:aws:s3:::{b}{suffix}" for b in buckets for suffix in ("", "/*")
+                        ],
+                    )
+                )
+                s3_endpoint.add_to_policy(
+                    iam.PolicyStatement(
+                        principals=[iam.AnyPrincipal()],
+                        actions=["s3:GetObject"],
+                        resources=[f"arn:aws:s3:::prod-{self.region}-starport-layer-bucket/*"],
+                    )
+                )
 
         # --- what a dashboard's role can ever be allowed ---------------------------------
         # dashyard creates one role per dashboard, with a policy for its data locations.
@@ -244,7 +320,9 @@ class DashyardStack(Stack):
                     ),
                     "DASHYARD_ECS_CLUSTER": cluster.cluster_name,
                     "DASHYARD_TASK_TEMPLATE": template.family,
-                    "DASHYARD_SUBNETS": ",".join(s.subnet_id for s in vpc.public_subnets),
+                    "DASHYARD_SUBNETS": ",".join(s.subnet_id for s in dashboard_subnets),
+                    # A public address is only for pulling images without a NAT gateway.
+                    "DASHYARD_ASSIGN_PUBLIC_IP": "false" if private else "true",
                     "DASHYARD_DASHBOARD_SECURITY_GROUP": (
                         dashboard_security_group.security_group_id
                     ),
@@ -320,6 +398,37 @@ class DashyardStack(Stack):
             )
         )
 
+        # --- optional: a role GitHub Actions can assume to push dashboard images ----------
+        if pushers:
+            provider_arn = github_oidc_provider_arn
+            if not provider_arn:
+                # An account can hold one provider per issuer: pass github_oidc_provider_arn
+                # if it already has GitHub's, or this fails to create.
+                provider_arn = iam.CfnOIDCProvider(
+                    self,
+                    "GitHubOidc",
+                    url="https://token.actions.githubusercontent.com",
+                    client_id_list=["sts.amazonaws.com"],
+                ).attr_arn
+            issuer = "token.actions.githubusercontent.com"
+            push_role = iam.Role(
+                self,
+                "GitHubPushRole",
+                description="Assumed by GitHub Actions to push dashboard images for dashyard",
+                assumed_by=iam.FederatedPrincipal(
+                    provider_arn,
+                    conditions={
+                        "StringEquals": {f"{issuer}:aud": "sts.amazonaws.com"},
+                        # These repositories exactly, any branch or tag of them.
+                        "StringLike": {f"{issuer}:sub": [f"repo:{r}:*" for r in pushers]},
+                    },
+                    assume_role_action="sts:AssumeRoleWithWebIdentity",
+                ),
+            )
+            repo.grant_push(push_role)  # this repository, and no other
+            CfnOutput(self, "GitHubPushRoleArn", value=push_role.role_arn)
+
+        CfnOutput(self, "DashboardsPrivate", value="true" if private else "false")
         CfnOutput(self, "AdminUrl", value=f"https://admin.{domain}")
         CfnOutput(self, "SignInRedirectUri", value=f"https://login.{domain}/auth/callback")
         # Point *.<domain> at this (a CNAME, or an alias record in Route 53).

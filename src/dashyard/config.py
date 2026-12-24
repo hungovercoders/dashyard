@@ -70,6 +70,10 @@ class Settings:
     ecs_cluster: str = field(default_factory=lambda: _env("DASHYARD_ECS_CLUSTER"))
     task_template: str = field(default_factory=lambda: _env("DASHYARD_TASK_TEMPLATE"))
     subnets: str = field(default_factory=lambda: _env("DASHYARD_SUBNETS"))
+    # "false" where dashboard tasks run in private subnets (the stack's private_dashboards).
+    assign_public_ip: bool = field(
+        default_factory=lambda: _env("DASHYARD_ASSIGN_PUBLIC_IP", "true") != "false"
+    )
     dashboard_security_group: str = field(
         default_factory=lambda: _env("DASHYARD_DASHBOARD_SECURITY_GROUP")
     )

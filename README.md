@@ -106,9 +106,11 @@ v0 leaves these out on purpose:
 
 - **Secrets management.** `env` is for plain settings; values are stored and shown as
   text. A dashboard that needs a password or API key has nowhere safe to get one.
-- **Private networking and egress controls.** Tasks run in public subnets with public IP
-  addresses and open egress. Nothing can connect in, but a container can call out
-  anywhere.
+- **Egress controls by default.** Out of the box, tasks run in public subnets with
+  public addresses and open egress: nothing can connect in, but a container can call out
+  anywhere. `-c private_dashboards=true` puts them in subnets with no route out; it is
+  written and tested against the template, not yet run in a real account, and has a
+  fixed monthly cost.
 - **Multi-tenant hosting.** One organisation per deployment.
 - **Public (unauthenticated) dashboards.** Every dashboard needs `access.groups`.
 - **Autoscaling beyond one instance.** One container per dashboard, and one instance of

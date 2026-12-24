@@ -343,8 +343,9 @@ class FargateRunner:
                     "subnets": self.settings.subnets.split(","),
                     # Inbound only from dashyard's own security group (see infra/stack.py).
                     "securityGroups": [self.settings.dashboard_security_group],
-                    # For pulling the image without a NAT gateway; nothing can connect in.
-                    "assignPublicIp": "ENABLED",
+                    # A public address is for pulling the image without a NAT gateway;
+                    # nothing can connect in. In private subnets there is none.
+                    "assignPublicIp": "ENABLED" if self.settings.assign_public_ip else "DISABLED",
                 }
             },
             "overrides": {

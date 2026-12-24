@@ -45,6 +45,11 @@ Optional:
 - `-c require_digests=false`: accept images named by tag. By default the stack only runs
   images named by digest (`...@sha256:...`), so what runs cannot change unless the
   definition does.
+- `-c private_dashboards=true`: run dashboard tasks in subnets with no route to the
+  internet. See [private dashboards](#private-dashboards).
+- `-c github_repositories=my-org/sales-dashboard,my-org/ops`: create a role those
+  repositories' workflows can assume to push images. See
+  [deploying from GitHub Actions](#deploying-dashboards-from-github-actions).
 - `-c oidc_groups_claim=...` (default `groups`) and `-c admin_groups=a,b` (default
   `admins`).
 
@@ -62,7 +67,7 @@ alias) to the `LoadBalancerDnsName` output. The stack does not manage DNS.
 | --- | --- |
 | S3 bucket | dashyard's own state, and its audit log (kept one year). Retained if the stack is destroyed. |
 | ECR repository | For dashboard images. Retained. |
-| VPC | Two public subnets. No NAT gateway. |
+| VPC | Two public subnets. No NAT gateway. With `private_dashboards`, two more subnets with no route out, and four VPC endpoints. |
 | ECS cluster | Fargate. |
 | dashyard | One Fargate task behind an Application Load Balancer: HTTPS with your certificate, HTTP redirected, idle timeout 10 minutes so quiet WebSockets survive. |
 | Task template | Copied for each dashboard, with its image, port, size and role. Includes a sidecar that stops a task after 12 hours as a backstop (not for `always_on`). |
@@ -104,6 +109,42 @@ cluster, and manage those roles. It has no access to any dashboard's data.
 Dashboard images must be in the stack's ECR repository (`EcrRepositoryUri`), or public
 and under an entry of `image_registries`.
 
+## Private dashboards
+
+By default dashboard tasks sit in public subnets with a public address and open egress:
+nothing can connect in, but a container can send what it reads anywhere. With
+`-c private_dashboards=true` they run in subnets that have no internet gateway and no
+NAT gateway, and reach only what they need, through VPC endpoints:
+
+| Endpoint | For |
+| --- | --- |
+| ECR (API and Docker) | pulling the dashboard's image |
+| CloudWatch Logs | the container's output |
+| S3 (gateway) | the dashboard's data, and the image layers ECR keeps there |
+
+The S3 endpoint carries a policy: only the buckets in `data_buckets` can be reached, and
+only to read. S3 is one service for every AWS account, so without that a container could
+upload what it read to a bucket of its author's, using keys baked into the image. (With
+`data_buckets=*` there is nothing to restrict it to, and that path stays open.)
+
+What changes for you:
+
+- **Images must be in the stack's ECR repository.** A public registry is out of reach, so
+  this cannot be combined with `image_registries`.
+- **Dashboards cannot call anything on the internet**: no external APIs, no package
+  downloads at start-up, no telemetry.
+- **Cost.** Three interface endpoints across two availability zones are billed by the
+  hour whether or not any dashboard runs. Check current VPC endpoint pricing for your
+  region; this fixed cost is why it is not the default.
+
+dashyard's own task stays in the public subnets: it has to reach your sign-in provider
+and GitHub's signing keys.
+
+**Status:** asserted on in the synthesized template only. It has not run in a real
+account; in particular, whether a task in these subnets starts at all (image pull and
+log delivery through the endpoints) is unproven. `task verify-aws` checks that the task
+has no public address and that its subnet has no route out.
+
 ## Check a real deployment
 
 ```sh
@@ -138,11 +179,21 @@ A workflow from that repository can then register or replace the dashboard `sale
 nothing else: it cannot list, stop or remove dashboards, or change this list. dashyard
 only accepts a GitHub token issued for its own admin address.
 
-**2. Let the repository push to ECR.** This part is AWS's, not dashyard's: an IAM role
-that trusts GitHub's OIDC provider for your repository and may push to the stack's ECR
-repository. The stack does not create it (an account can have only one GitHub OIDC
-provider, and you may already have it). AWS documents the set-up under "Use IAM roles to
-connect GitHub Actions to actions in AWS".
+**2. Let the repository push to ECR.** The workflow needs an IAM role that trusts
+GitHub's OIDC provider for your repository and may push to the stack's ECR repository.
+The stack creates one if you name the repositories:
+
+```sh
+task deploy -- ... -c github_repositories=my-org/sales-dashboard,my-org/ops
+```
+
+Its ARN is the `GitHubPushRoleArn` output; use it as `aws-role-arn` below. It trusts
+exactly those repositories (any branch or tag; no wildcards for the owner or the name)
+and can push to the stack's repository and nothing else. An account can hold only one
+OIDC provider for GitHub: if yours already has it, pass its ARN as
+`-c github_oidc_provider_arn=arn:aws:iam::...:oidc-provider/token.actions.githubusercontent.com`,
+otherwise the stack creates it. This list says who may push images; dashyard's Deployers
+list (step 1) says who may deploy them. A repository needs to be on both.
 
 **3. The workflow:**
 

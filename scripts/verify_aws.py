@@ -264,6 +264,24 @@ def main() -> None:
                 "the task is in the dashboards' security group only",
             )
 
+            if out.get("DashboardsPrivate") == "true":
+                interface = ec2.describe_network_interfaces(NetworkInterfaceIds=[eni])[
+                    "NetworkInterfaces"
+                ][0]
+                check("Association" not in interface, "the task has no public address")
+                tables = ec2.describe_route_tables(
+                    Filters=[{"Name": "association.subnet-id", "Values": [interface["SubnetId"]]}]
+                )["RouteTables"]
+                ways_out = [
+                    r for t in tables for r in t["Routes"]
+                    if r.get("GatewayId", "").startswith("igw-") or r.get("NatGatewayId")
+                ]  # fmt: skip
+                check(
+                    tables and not ways_out,
+                    "its subnet has no route to the internet",
+                    str(ways_out),
+                )
+
         print("from the outside")
         url = f"https://{NAME}.{domain}/"
         check(http("GET", url)[0] == 401, f"{url} serves nothing without signing in")
